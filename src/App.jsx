@@ -1,0 +1,941 @@
+import { createSignal, onMount, onCleanup } from 'solid-js';
+import Hls from 'hls.js';
+import {
+  CACHE_KEY, SETTINGS_KEY, CACHE_FILE, SAVE_THROTTLE_MS,
+  loadCache, saveCache, loadCacheFromFile, saveCacheToFile,
+  loadSettings as loadSettingsFn, saveSettings as saveSettingsFn,
+  formatTime, computeShrunkSize, getVideoBounds,
+  normalizeSelection, denormalizeSelection, constrainSelection, getMousePos,
+  applyCropTransform,
+  playerState, setPlayerState,
+  playlistState, setPlaylistState,
+  settingsState, setSettingsState,
+  cropState, setCropState,
+} from './stores';
+
+const { invoke, convertFileSrc } = window.__TAURI__.core;
+const { getCurrentWindow } = window.__TAURI__.window;
+const { PhysicalSize } = window.__TAURI__.dpi;
+import Controls from './components/Controls';
+import Playlist from './components/Playlist';
+import Settings from './components/Settings';
+import CropOverlay from './components/CropOverlay';
+
+// 状态说明: 视频状态缓存（内存中，每个视频的播放位置、音量、速度等）
+const videoStates = {};
+// 功能: 节流保存最后执行时间（避免频繁保存缓存）
+let lastSaveTime = 0;
+// 功能: 控制栏自动隐藏定时器
+let hideTimeout = null;
+// 功能: 鼠标是否在播放器区域内
+let mouseOverPlayer = false;
+// 功能: 用户是否正在拖动进度条
+let isDraggingProgress = false;
+// 功能: 窗口是否正在由裁剪功能调整大小
+let isResizingWindow = false;
+// 功能: 裁剪应用后的目标宽高比（用于窗口Resize监听）
+let targetAspectRatio = null;
+// 功能: 上一次设置的窗口尺寸（用于防止重复设置）
+let lastSetSize = null;
+// 功能: 裁剪前的窗口尺寸（用于退出裁剪时恢复）
+let preCropSize = null;
+
+// 裁剪交互状态机:
+let cropMode = false;          // 状态说明: 是否处于裁剪框选模式
+let cropApplied = false;      // 状态说明: 裁剪是否已应用（窗口已调整）
+let isDrawingCrop = false;    // 状态说明: 是否正在绘制新选区
+let isDraggingCrop = false;   // 状态说明: 是否正在拖动已有选区
+let isResizingCrop = false;   // 状态说明: 是否正在调整选区大小
+let resizeHandle = null;      // 状态说明: 当前调整大小的把手位置
+let cropSelection = null;      // 状态说明: 当前选区像素坐标
+let cropSelectionNorm = null; // 状态说明: 当前选区归一化坐标
+let cropDragStart = null;     // 状态说明: 拖动起始位置
+let cropSelectionStart = null;// 状态说明: 拖动前选区位置（用于计算偏移）
+
+// 功能: HLS实例引用（用于销毁和重新创建）
+let hlsInstance = null;
+
+export default function App() {
+  let videoEl;
+  let videoWrapperEl;
+
+  // 功能: 速度菜单展开状态（SolidJS信号）
+  const [speedMenuOpen, setSpeedMenuOpen] = createSignal(false);
+  // 功能: 设置面板展开状态
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+  // 功能: 设置面板草稿状态（保存编辑中的设置值）
+  const [settingsDraft, setSettingsDraft] = createSignal(null);
+  // 功能: 拖拽文件到播放器上方时的高亮状态
+  const [isDraggingOver, setIsDraggingOver] = createSignal(false);
+  // 状态说明: 控制栏实际显示/隐藏状态（由 autoHide 模式和鼠标位置共同决定）
+  const [controlsHidden, setControlsHidden] = createSignal(false);
+
+  onMount(() => {
+    const loaded = loadSettingsFn();
+    if (loaded) {
+      setSettingsState({
+        seekForwardStep: Math.max(5, Math.min(300, loaded.seekForwardStep || 5)),
+        seekBackwardStep: Math.max(5, Math.min(300, loaded.seekBackwardStep || 5)),
+        cacheToFile: !!loaded.cacheToFile,
+      });
+    }
+
+    restoreCache();
+    setupVideoListeners();
+    setupKeyboardListeners();
+    setupResizeListener();
+    setupClickOutsideListener();
+
+    // Debug: 打印初始尺寸和 crop 状态
+    requestAnimationFrame(() => {
+      const root = document.getElementById('root');
+      const body = document.body;
+      const wrapper = videoWrapperEl;
+      const video = videoEl;
+      console.log('[DEBUG] Initial sizes:', {
+        window: { innerWidth: window.innerWidth, innerHeight: window.innerHeight },
+        body: { w: body.clientWidth, h: body.clientHeight },
+        root: root ? { w: root.clientWidth, h: root.clientHeight } : null,
+        wrapper: wrapper ? { w: wrapper.clientWidth, h: wrapper.clientHeight } : null,
+        video: video ? { w: video.clientWidth, h: video.clientHeight, style: { transform: video.style.transform, transformOrigin: video.style.transformOrigin } } : null,
+      });
+      console.log('[DEBUG] Initial crop state:', {
+        cropMode, cropApplied, cropSelection, cropSelectionNorm, targetAspectRatio,
+        storeCropState: cropState
+      });
+    });
+  });
+
+  onCleanup(() => {
+    removeCropListeners();
+    handleBeforeUnload();
+  });
+
+// 功能: 设置视频元素的事件监听器（play/pause/timeupdate/loadedmetadata/ended/error/loadeddata）
+  function setupVideoListeners() {
+    if (!videoEl) return;
+
+    videoEl.addEventListener('play', () => {
+      setPlayerState('isPlaying', true);
+      hideTimeout = setTimeout(() => {
+        if (settingsState.autoHide && !mouseOverPlayer) {
+          setControlsHidden(true);
+        }
+      }, 1000);
+    });
+
+    videoEl.addEventListener('pause', () => {
+      setPlayerState('isPlaying', false);
+      clearTimeout(hideTimeout);
+      setControlsHidden(false);
+      handleSaveCurrentState();
+      handleSaveAllCache();
+    });
+
+    videoEl.addEventListener('timeupdate', () => {
+      if (!isDraggingProgress && videoEl.duration) {
+        const value = (videoEl.currentTime / videoEl.duration) * 100;
+        setPlayerState({ currentTime: videoEl.currentTime, duration: videoEl.duration });
+        const progressBar = document.getElementById('progressBar');
+        if (progressBar) {
+          progressBar.value = value;
+          progressBar.style.setProperty('--progress', `${value}%`);
+        }
+        updateTimeDisplay();
+        throttledSave(() => saveCurrentStateOnly({ currentTime: videoEl.currentTime }));
+      }
+    });
+
+    videoEl.addEventListener('loadedmetadata', () => {
+      if (cropMode || cropApplied) handleClearCrop();
+      setPlayerState({ duration: videoEl.duration, hasVideo: true });
+      updateTimeDisplay();
+
+      const currentPath = playlistState.items[playlistState.currentIndex]?.path;
+      const state = videoStates[currentPath];
+      if (state?.currentTime && state.currentTime > 0) {
+        videoEl.currentTime = state.currentTime;
+        const progress = (state.currentTime / videoEl.duration) * 100;
+        const progressBar = document.getElementById('progressBar');
+        if (progressBar) {
+          progressBar.value = progress;
+          progressBar.style.setProperty('--progress', `${progress}%`);
+        }
+      }
+      videoEl.play();
+    });
+
+    videoEl.addEventListener('ended', () => {
+      clearTimeout(hideTimeout);
+      setControlsHidden(false);
+      if (playlistState.currentIndex < playlistState.items.length - 1) {
+        handlePlayNext();
+      } else {
+        setPlayerState('isPlaying', false);
+      }
+    });
+
+    videoEl.addEventListener('error', async () => {
+      const error = videoEl.error;
+      await invoke('log_message', { level: 'error', message: `视频播放错误: ${error ? error.code : '未知'}` });
+    });
+
+    videoEl.addEventListener('loadeddata', () => {
+      setPlayerState('isLoading', false);
+      const overlay = document.getElementById('videoOverlay');
+      if (overlay) overlay.style.display = 'none';
+    });
+  }
+
+// 功能: 设置键盘快捷键监听（Space/方向键/M/F/H/P/C）
+  function setupKeyboardListeners() {
+    document.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT') return;
+      switch (e.code) {
+        case 'Space':
+          e.preventDefault();
+          handleTogglePlayPause();
+          break;
+        case 'ArrowLeft':
+          e.preventDefault();
+          if (videoEl?.duration) {
+            videoEl.currentTime = Math.max(0, videoEl.currentTime - settingsState.seekBackwardStep);
+            saveCurrentStateOnly({ currentTime: videoEl.currentTime });
+            throttledSave(handleSaveAllCache);
+          }
+          break;
+        case 'ArrowRight':
+          e.preventDefault();
+          if (videoEl?.duration) {
+            videoEl.currentTime = Math.min(videoEl.duration, videoEl.currentTime + settingsState.seekForwardStep);
+            saveCurrentStateOnly({ currentTime: videoEl.currentTime });
+            throttledSave(handleSaveAllCache);
+          }
+          break;
+        case 'ArrowUp':
+          e.preventDefault();
+          if (videoEl) {
+            const newVol = Math.min(100, Math.round(videoEl.volume * 100) + 10);
+            videoEl.volume = newVol / 100;
+            setPlayerState({ volume: newVol, isMuted: newVol === 0 });
+            saveCurrentStateOnly({ volume: newVol });
+            throttledSave(handleSaveAllCache);
+          }
+          break;
+        case 'ArrowDown':
+          e.preventDefault();
+          if (videoEl) {
+            const newVol = Math.max(0, Math.round(videoEl.volume * 100) - 10);
+            videoEl.volume = newVol / 100;
+            setPlayerState({ volume: newVol, isMuted: newVol === 0 });
+            saveCurrentStateOnly({ volume: newVol });
+            throttledSave(handleSaveAllCache);
+          }
+          break;
+        case 'KeyM':
+          handleToggleMute();
+          break;
+        case 'KeyF':
+          handleToggleFullscreen();
+          break;
+        case 'KeyH':
+          handleToggleControls();
+          break;
+        case 'KeyP':
+          setPlaylistState('isOpen', !playlistState.isOpen);
+          break;
+        case 'KeyC':
+          handleToggleCropMode();
+          break;
+      }
+    });
+  }
+
+// 功能: 设置窗口Resize监听（裁剪应用后窗口大小调整）
+  function setupResizeListener() {
+    window.addEventListener('resize', () => {
+      if (isResizingWindow) return;
+      if (targetAspectRatio !== null) {
+        const win = getCurrentWindow();
+        win.innerSize().then(size => {
+          const { w: newW, h: newH } = computeShrunkSize(size.width, size.height, targetAspectRatio);
+          if (newW !== size.width || newH !== size.height) {
+            isResizingWindow = true;
+            lastSetSize = { w: newW, h: newH };
+            win.setSize(new PhysicalSize(newW, newH)).then(() => {
+              isResizingWindow = false;
+              handleReapplyCrop();
+            });
+          }
+        });
+      } else if (cropApplied && cropSelectionNorm) {
+        handleReapplyCrop();
+      }
+    });
+  }
+
+// 功能: 设置点击外部关闭监听（速度菜单、播放列表侧边栏）
+  function setupClickOutsideListener() {
+    document.addEventListener('click', (e) => {
+      const speedBtn = document.getElementById('speedBtn');
+      if (speedBtn && !speedBtn.contains(e.target)) {
+        setSpeedMenuOpen(false);
+      }
+      const playlistEl = document.getElementById('playlistSidebar');
+      const playlistBtn = document.getElementById('playlistBtn');
+      if (playlistEl?.classList.contains('show') && !playlistEl.contains(e.target) && !playlistBtn?.contains(e.target)) {
+        setPlaylistState('isOpen', false);
+      }
+    });
+  }
+
+// 功能: 窗口Resize后重新应用裁剪变换（使用归一化坐标恢复选区）
+  function handleReapplyCrop() {
+    if (cropApplied && cropSelectionNorm && videoEl && videoWrapperEl) {
+      videoEl.style.transition = '';
+      videoEl.style.transform = '';
+      const vb = getVideoBounds(videoEl, videoWrapperEl);
+      const currentSel = denormalizeSelection(cropSelectionNorm, vb);
+      if (currentSel) {
+        cropSelection = currentSel;
+        setCropState('selection', currentSel);
+        applyCropTransform(currentSel, videoEl, videoWrapperEl);
+      }
+    }
+  }
+
+// 功能: 保存当前视频状态到内存缓存（不带节流）
+  function saveCurrentStateOnly(updates = null) {
+    const currentPath = playlistState.items[playlistState.currentIndex]?.path;
+    if (!currentPath) return;
+    if (!videoStates[currentPath]) videoStates[currentPath] = {};
+    if (updates) {
+      for (const [key, value] of Object.entries(updates)) {
+        videoStates[currentPath][key] = value;
+      }
+    }
+  }
+
+// 功能: 保存当前视频状态（封装调用saveCurrentStateOnly）
+  function handleSaveCurrentState(updates = null) {
+    saveCurrentStateOnly(updates);
+  }
+
+// 功能: 保存所有播放列表和视频状态到缓存（localStorage和文件）
+  function handleSaveAllCache() {
+    const cacheData = {
+      playlist: playlistState.items,
+      currentIndex: playlistState.currentIndex,
+      videoStates,
+    };
+    saveCache(cacheData);
+    if (settingsState.cacheToFile) {
+      saveCacheToFile(cacheData);
+    }
+  }
+
+// 功能: 页面卸载前保存缓存（beforeunload事件处理）
+  function handleBeforeUnload() {
+    handleSaveAllCache();
+  }
+
+// 功能: 节流保存函数（1秒间隔，避免频繁写入存储）
+  function throttledSave(saveFn) {
+    const now = Date.now();
+    if (now - lastSaveTime >= SAVE_THROTTLE_MS) {
+      lastSaveTime = now;
+      saveFn();
+    }
+  }
+
+// 功能: 更新页面时间显示（当前时间和总时长）
+  function updateTimeDisplay() {
+    const currentTimeEl = document.getElementById('currentTime');
+    const durationEl = document.getElementById('duration');
+    if (currentTimeEl) currentTimeEl.textContent = formatTime(videoEl?.currentTime || 0);
+    if (durationEl) durationEl.textContent = formatTime(videoEl?.duration || 0);
+  }
+
+// 功能: 应用启动时恢复播放列表和视频状态缓存
+  function restoreCache() {
+    let cache = null;
+    if (settingsState.cacheToFile) {
+      loadCacheFromFile().then(fileCache => {
+        if (fileCache) {
+          cache = fileCache;
+          applyRestoredCache(cache);
+        } else {
+          cache = loadCache();
+          if (cache) applyRestoredCache(cache);
+        }
+      });
+    } else {
+      cache = loadCache();
+      if (cache) applyRestoredCache(cache);
+    }
+  }
+
+// 功能: 将缓存数据应用到播放列表和视频状态
+  function applyRestoredCache(cache) {
+    const restoredPlaylist = cache.playlist || [];
+    Object.assign(videoStates, cache.videoStates || {});
+    setPlaylistState({ items: restoredPlaylist, currentIndex: cache.currentIndex >= 0 ? cache.currentIndex : -1 });
+    if (restoredPlaylist.length > 0 && cache.currentIndex >= 0) {
+      const idx = Math.min(cache.currentIndex, restoredPlaylist.length - 1);
+      handleLoadVideo(restoredPlaylist[idx].path, true);
+    }
+  }
+
+// 功能: 加载指定路径的视频（处理HLS m3u8格式）
+  async function handleLoadVideo(filePath, restoreState = false) {
+    // 关键处理: 无论是否处于裁剪模式，加载新视频时都清除 transform
+    // 防止上一次裁剪的 CSS 变换残留影响新视频
+    if (videoEl) {
+      videoEl.style.transformOrigin = '';
+      videoEl.style.transform = '';
+      videoEl.style.transition = '';
+    }
+    cropMode = false;
+    cropApplied = false;
+    cropSelection = null;
+    cropSelectionNorm = null;
+    targetAspectRatio = null;
+    lastSetSize = null;
+    preCropSize = null;
+    isResizingWindow = false;
+    setCropState({ mode: false, applied: false, selection: null, selectionNorm: null });
+
+    setPlayerState({ isLoading: true, videoTitle: '加载中...' });
+    const overlay = document.getElementById('videoOverlay');
+    if (overlay) overlay.style.display = 'flex';
+
+    try {
+      if (hlsInstance) {
+        hlsInstance.destroy();
+        hlsInstance = null;
+      }
+
+      const videoInfo = await invoke('get_video_path', { path: filePath });
+      const assetUrl = convertFileSrc(filePath);
+
+      if (filePath.endsWith('.m3u8')) {
+        if (Hls.isSupported()) {
+          const dirPath = filePath.substring(0, filePath.lastIndexOf('\\'));
+          const response = await fetch(assetUrl);
+          let m3u8Content = await response.text();
+          m3u8Content = m3u8Content.replace(/^([^#\n][^\n]*\.ts)$/gm, (match) => {
+            const localPath = dirPath + '\\' + match.replace(/\//g, '\\');
+            return convertFileSrc(localPath);
+          });
+          const blob = new Blob([m3u8Content], { type: 'application/vnd.apple.mpegurl' });
+          const blobUrl = URL.createObjectURL(blob);
+          hlsInstance = new Hls();
+          hlsInstance.loadSource(blobUrl);
+          hlsInstance.attachMedia(videoEl);
+          hlsInstance.on(Hls.Events.ERROR, (event, data) => {
+            console.error('[HLS Error]', data);
+            invoke('log_message', { level: 'error', message: `HLS 错误: ${data.type} - ${data.details}` });
+          });
+        } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+          videoEl.src = assetUrl;
+        } else {
+          alert('浏览器不支持 m3u8 格式');
+          return;
+        }
+      } else {
+        videoEl.src = assetUrl;
+      }
+
+      setPlayerState('videoTitle', videoInfo.name);
+
+      const state = videoStates[filePath];
+      if (state) {
+        if (state.volume !== undefined) {
+          videoEl.volume = state.volume / 100;
+          videoEl.muted = state.volume === 0;
+          setPlayerState({ volume: state.volume, isMuted: state.volume === 0 });
+        }
+        if (state.playbackRate !== undefined) {
+          videoEl.playbackRate = state.playbackRate;
+          setPlayerState('playbackRate', state.playbackRate);
+        }
+      }
+    } catch (err) {
+      await invoke('log_message', { level: 'error', message: `加载视频错误: ${err}` });
+      alert(`加载视频错误: ${err}`);
+    }
+  }
+
+// 功能: 打开文件选择对话框并加载选中的视频
+  function handleOpenFile() {
+    invoke('plugin:dialog|open', {
+      multiple: true,
+      filters: [{
+        name: 'Video',
+        extensions: ['mp4', 'webm', 'ogg', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'm3u8']
+      }]
+    }).then(selected => {
+      if (selected) {
+        const files = Array.isArray(selected) ? selected : [selected];
+        if (files.length > 0) {
+          handleAddToPlaylist(files);
+          const startIdx = playlistState.items.length - files.length;
+          handleLoadVideo(playlistState.items[startIdx].path);
+        }
+      }
+    });
+  }
+
+// 功能: 将文件添加到播放列表（去重后追加）
+  function handleAddToPlaylist(files) {
+    files.forEach(filePath => {
+      const name = filePath.split(/[\\/]/).pop();
+      if (!playlistState.items.some(item => item.path === filePath)) {
+        setPlaylistState('items', prev => [...prev, { path: filePath, name }]);
+      }
+    });
+    throttledSave(handleSaveAllCache);
+  }
+
+// 功能: 从播放列表移除指定索引的视频项
+  function handleRemoveFromPlaylist(index) {
+    const removedPath = playlistState.items[index]?.path;
+    if (removedPath) delete videoStates[removedPath];
+
+    const newItems = [...playlistState.items];
+    newItems.splice(index, 1);
+    setPlaylistState('items', newItems);
+
+    if (playlistState.currentIndex === index) {
+      if (newItems.length > 0) {
+        const newIndex = Math.min(index, newItems.length - 1);
+        setPlaylistState('currentIndex', newIndex);
+        handleLoadVideo(newItems[newIndex].path);
+      } else {
+        setPlaylistState('currentIndex', -1);
+        setPlayerState({ videoTitle: '未加载视频', hasVideo: false });
+        if (videoEl) videoEl.src = '';
+      }
+    } else if (playlistState.currentIndex > index) {
+      setPlaylistState('currentIndex', prev => prev - 1);
+    }
+    handleSaveAllCache();
+  }
+
+// 功能: 清空播放列表
+  function handleClearPlaylist() {
+    setPlaylistState({ items: [], currentIndex: -1 });
+    Object.keys(videoStates).forEach(k => delete videoStates[k]);
+    if (videoEl) videoEl.src = '';
+    setPlayerState({ videoTitle: '未加载视频', hasVideo: false });
+    handleSaveAllCache();
+  }
+
+// 功能: 播放下一首（播放列表中当前视频的下一个）
+  function handlePlayNext() {
+    if (playlistState.currentIndex < playlistState.items.length - 1) {
+      const nextIdx = playlistState.currentIndex + 1;
+      setPlaylistState('currentIndex', nextIdx);
+      handleLoadVideo(playlistState.items[nextIdx].path);
+    }
+  }
+
+// 功能: 播放上一首
+  function handlePlayPrev() {
+    if (playlistState.currentIndex > 0) {
+      const prevIdx = playlistState.currentIndex - 1;
+      setPlaylistState('currentIndex', prevIdx);
+      handleLoadVideo(playlistState.items[prevIdx].path);
+    }
+  }
+
+// 功能: 切换播放/暂停状态
+  function handleTogglePlayPause() {
+    if (videoEl?.src) {
+      if (videoEl.paused) videoEl.play();
+      else videoEl.pause();
+    }
+  }
+
+// 功能: 停止视频播放并重置到开头
+  function handleStopVideo() {
+    if (videoEl?.src) {
+      videoEl.pause();
+      videoEl.currentTime = 0;
+      setPlayerState({ currentTime: 0, isPlaying: false });
+      const progressBar = document.getElementById('progressBar');
+      if (progressBar) {
+        progressBar.value = 0;
+        progressBar.style.setProperty('--progress', '0%');
+      }
+      updateTimeDisplay();
+      saveCurrentStateOnly({ currentTime: 0 });
+      handleSaveAllCache();
+    }
+  }
+
+// 功能: 切换静音状态
+  function handleToggleMute() {
+    if (!videoEl) return;
+    if (videoEl.muted || videoEl.volume === 0) {
+      videoEl.muted = false;
+      const vol = playerState.volume || 100;
+      videoEl.volume = vol / 100;
+      setPlayerState({ isMuted: false });
+    } else {
+      videoEl.muted = true;
+      setPlayerState({ isMuted: true });
+    }
+  }
+
+// 功能: 切换全屏模式（Tauri窗口全屏）
+  async function handleToggleFullscreen() {
+    try {
+      const win = getCurrentWindow();
+      const isFS = await win.isFullscreen();
+      if (isFS) await win.setFullscreen(false);
+      else await win.setFullscreen(true);
+    } catch (err) {
+      console.error('全屏切换错误:', err);
+    }
+  }
+
+// 功能: 切换控制栏显示/隐藏
+  // 功能: 切换控制栏自动隐藏模式
+  function handleToggleControls() {
+    toggleControls();
+    // 如果关闭自动隐藏，立即显示控制栏
+    if (!settingsState.autoHide) {
+      setControlsHidden(false);
+    }
+  }
+
+// 功能: 设置音量并保存到当前视频状态
+  function handleSetVolume(value) {
+    if (!videoEl) return;
+    videoEl.volume = value / 100;
+    videoEl.muted = value === 0;
+    setPlayerState({ volume: value, isMuted: value === 0 });
+    saveCurrentStateOnly({ volume: value });
+    throttledSave(handleSaveAllCache);
+  }
+
+// 功能: 设置播放速度并保存到当前视频状态
+  function handleSetSpeed(speed) {
+    if (!videoEl) return;
+    videoEl.playbackRate = speed;
+    setPlayerState('playbackRate', speed);
+    setSpeedMenuOpen(false);
+    saveCurrentStateOnly({ playbackRate: speed });
+    invoke('log_message', { level: 'info', message: `设置播放速度: ${speed}x` });
+  }
+
+// 功能: 跳转到指定播放进度（百分比0-100）
+  function handleSeek(value) {
+    if (!videoEl?.duration) return;
+    videoEl.currentTime = (value / 100) * videoEl.duration;
+    saveCurrentStateOnly({ currentTime: videoEl.currentTime });
+    handleSaveAllCache();
+  }
+
+// 功能: 进度条拖动开始（标记正在拖动，避免timeupdate更新进度）
+  function handleProgressDragStart() {
+    isDraggingProgress = true;
+  }
+
+  function handleProgressDragEnd() {
+    isDraggingProgress = false;
+    handleSeek(parseFloat(document.getElementById('progressBar')?.value || 0));
+  }
+
+  function handleToggleCropMode() {
+    cropMode = !cropMode;
+    setCropState('mode', cropMode);
+    if (!cropMode) {
+      handleClearCrop();
+    }
+  }
+
+  function removeCropListeners() {
+    document.removeEventListener('mousemove', handleCropMouseMove);
+    document.removeEventListener('mouseup', handleCropMouseUp);
+  }
+
+  function handleClearCrop() {
+    cropMode = false;
+    cropApplied = false;
+    isDrawingCrop = false;
+    isDraggingCrop = false;
+    isResizingCrop = false;
+    cropSelection = null;
+    cropSelectionNorm = null;
+    targetAspectRatio = null;
+    lastSetSize = null;
+    isResizingWindow = false;
+    removeCropListeners();
+    if (videoEl) {
+      videoEl.style.transformOrigin = '';
+      videoEl.style.transform = '';
+      videoEl.style.transition = '';
+    }
+    if (preCropSize) {
+      const win = getCurrentWindow();
+      win.setSize(new PhysicalSize(preCropSize.w, preCropSize.h));
+      preCropSize = null;
+    }
+    setCropState({ mode: false, applied: false, selection: null, selectionNorm: null });
+  }
+
+  function handleCropMouseDown(e) {
+    if (!cropMode && !cropApplied) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = videoWrapperEl.getBoundingClientRect();
+    const pos = getMousePos(e, rect);
+    const handle = e.target.closest('.crop-handle');
+    const targetIsSelection = e.target.classList.contains('crop-selection');
+    const targetIsOverlay = e.target.classList.contains('crop-overlay');
+    if (handle) {
+      isResizingCrop = true;
+      resizeHandle = handle.dataset.handle;
+      cropDragStart = pos;
+      cropSelectionStart = { ...cropSelection };
+    } else if (targetIsSelection && cropApplied) {
+      isDraggingCrop = true;
+      cropDragStart = pos;
+      cropSelectionStart = { ...cropSelection };
+    } else if (targetIsOverlay && cropMode) {
+      isDrawingCrop = true;
+      cropDragStart = pos;
+      cropSelection = { x: pos.x, y: pos.y, w: 0, h: 0 };
+      setCropState('selection', cropSelection);
+    } else {
+      return;
+    }
+    document.addEventListener('mousemove', handleCropMouseMove);
+    document.addEventListener('mouseup', handleCropMouseUp);
+  }
+
+  function handleCropMouseMove(e) {
+    if (!isDrawingCrop && !isDraggingCrop && !isResizingCrop) return;
+    const rect = videoWrapperEl.getBoundingClientRect();
+    const pos = getMousePos(e, rect);
+    if (isDrawingCrop) {
+      const x = Math.min(cropDragStart.x, pos.x);
+      const y = Math.min(cropDragStart.y, pos.y);
+      const w = Math.abs(pos.x - cropDragStart.x);
+      const h = Math.abs(pos.y - cropDragStart.y);
+      cropSelection = constrainSelection({ x, y, w, h }, rect);
+      setCropState('selection', cropSelection);
+    } else if (isDraggingCrop && cropSelection) {
+      const dx = pos.x - cropDragStart.x;
+      const dy = pos.y - cropDragStart.y;
+      cropSelection = constrainSelection({
+        x: cropSelectionStart.x + dx,
+        y: cropSelectionStart.y + dy,
+        w: cropSelectionStart.w,
+        h: cropSelectionStart.h,
+      }, rect);
+      setCropState('selection', cropSelection);
+    } else if (isResizingCrop && cropSelection) {
+      const dx = pos.x - cropDragStart.x;
+      const dy = pos.y - cropDragStart.y;
+      let newSel = { ...cropSelectionStart };
+      switch (resizeHandle) {
+        case 'nw': newSel.x += dx; newSel.y += dy; newSel.w -= dx; newSel.h -= dy; break;
+        case 'n': newSel.y += dy; newSel.h -= dy; break;
+        case 'ne': newSel.y += dy; newSel.w += dx; newSel.h -= dy; break;
+        case 'w': newSel.x += dx; newSel.w -= dx; break;
+        case 'e': newSel.w += dx; break;
+        case 'sw': newSel.x += dx; newSel.w -= dx; newSel.h += dy; break;
+        case 's': newSel.h += dy; break;
+        case 'se': newSel.w += dx; newSel.h += dy; break;
+      }
+      if (newSel.w < 0) { newSel.x += newSel.w; newSel.w = Math.abs(newSel.w); }
+      if (newSel.h < 0) { newSel.y += newSel.h; newSel.h = Math.abs(newSel.h); }
+      cropSelection = constrainSelection(newSel, rect);
+      setCropState('selection', cropSelection);
+    }
+  }
+
+  function handleCropMouseUp() {
+    removeCropListeners();
+    if (isDrawingCrop) {
+      isDrawingCrop = false;
+      if (cropSelection && cropSelection.w >= 20 && cropSelection.h >= 20) {
+        handleApplyCrop(cropSelection);
+      }
+    } else if (isDraggingCrop) {
+      isDraggingCrop = false;
+      if (cropSelection) handleApplyCrop(cropSelection);
+    } else if (isResizingCrop) {
+      isResizingCrop = false;
+      resizeHandle = null;
+      if (cropSelection) handleApplyCrop(cropSelection);
+    }
+  }
+
+  function handleApplyCrop(sel) {
+    if (!sel || sel.w < 20 || sel.h < 20) return;
+    cropApplied = true;
+    cropMode = false;
+    cropSelection = { ...sel };
+    const vb = getVideoBounds(videoEl, videoWrapperEl);
+    cropSelectionNorm = normalizeSelection(sel, vb);
+    setCropState({ mode: false, applied: true, selection: { ...sel }, selectionNorm: cropSelectionNorm });
+
+    const win = getCurrentWindow();
+    win.innerSize().then(size => {
+      preCropSize = { w: size.width, h: size.height };
+      const selRatio = sel.w / sel.h;
+      targetAspectRatio = selRatio;
+      const { w: newW, h: newH } = computeShrunkSize(size.width, size.height, selRatio);
+      if (newW < size.width || newH < size.height) {
+        isResizingWindow = true;
+        lastSetSize = { w: newW, h: newH };
+        win.setSize(new PhysicalSize(newW, newH)).then(() => {
+          isResizingWindow = false;
+          handleReapplyCrop();
+        });
+      } else {
+        applyCropTransform(sel, videoEl, videoWrapperEl);
+      }
+    });
+  }
+
+  function handleOpenSettings() {
+    setSettingsDraft({
+      seekForwardStep: settingsState.seekForwardStep,
+      seekBackwardStep: settingsState.seekBackwardStep,
+      cacheToFile: settingsState.cacheToFile,
+    });
+    setSettingsOpen(true);
+  }
+
+  function handleCloseSettings() {
+    setSettingsOpen(false);
+    setSettingsDraft(null);
+  }
+
+  function handleSaveSettings() {
+    const draft = settingsDraft();
+    if (draft) {
+      const { seekForwardStep, seekBackwardStep, cacheToFile } = draft;
+      if (seekForwardStep < 5 || seekForwardStep > 300 || seekBackwardStep < 5 || seekBackwardStep > 300) {
+        alert('快进/后退幅度必须在 5 秒到 300 秒之间');
+        return;
+      }
+      setSettingsState({ seekForwardStep, seekBackwardStep, cacheToFile });
+      saveSettingsFn();
+    }
+    handleCloseSettings();
+  }
+
+  function handleDragOver(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(true);
+  }
+
+  function handleDragLeave(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(false);
+  }
+
+  async function handleDrop(e) {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    const paths = e.dataTransfer?.files ? Array.from(e.dataTransfer.files).map(f => f.path || f.name) : [];
+    if (paths.length > 0) {
+      handleAddToPlaylist(paths);
+      const startIdx = playlistState.items.length - paths.length;
+      handleLoadVideo(playlistState.items[startIdx].path);
+    }
+  }
+
+  return (
+    <div class="player-container">
+      <div class="video-wrapper"
+        ref={el => videoWrapperEl = el}
+        onMouseEnter={() => { mouseOverPlayer = true; clearTimeout(hideTimeout); setControlsHidden(false); }}
+        onMouseLeave={() => { mouseOverPlayer = false; if (settingsState.autoHide && playerState.isPlaying) { hideTimeout = setTimeout(() => setControlsHidden(true), 1000); } }}
+        onMouseMove={(e) => { if (cropMode || cropApplied) handleCropMouseMove(e); }}
+        onMouseUp={() => { if (cropMode || cropApplied) handleCropMouseUp(); }}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        classList={{ 'drag-over': isDraggingOver() }}
+      >
+        <video
+          id="videoPlayer"
+          ref={el => videoEl = el}
+          preload="metadata"
+          onClick={() => { if (!cropMode) handleTogglePlayPause(); }}
+        >
+          您的浏览器不支持 HTML5 视频播放。
+        </video>
+
+        <div class="video-overlay" id="videoOverlay" style={{ display: playerState.isLoading ? 'flex' : 'none' }}>
+          <div class="drop-hint">
+            <div class="drop-icon">📂</div>
+            <p>拖拽视频文件到这里</p>
+            <p>或点击下方按钮选择文件</p>
+          </div>
+        </div>
+
+        {cropState.mode && (
+          <CropOverlay
+            cropState={cropState}
+            onMouseDown={handleCropMouseDown}
+          />
+        )}
+
+        {cropState.applied && (
+          <button class="exit-crop-btn visible" id="exitCropBtn" title="退出裁剪模式" onClick={handleClearCrop}>✕</button>
+        )}
+      </div>
+
+      <Controls
+        playerState={playerState}
+        settings={settingsState}
+        controlsHidden={controlsHidden()}
+        autoHide={settingsState.autoHide}
+        onTogglePlayPause={handleTogglePlayPause}
+        onStop={handleStopVideo}
+        onOpenFile={handleOpenFile}
+        onToggleFullscreen={handleToggleFullscreen}
+        onToggleMute={handleToggleMute}
+        onSetVolume={handleSetVolume}
+        onSetSpeed={handleSetSpeed}
+        onToggleControls={handleToggleControls}
+        onTogglePlaylist={() => setPlaylistState('isOpen', !playlistState.isOpen)}
+        onToggleCrop={handleToggleCropMode}
+        cropActive={cropState.applied}
+        onOpenSettings={handleOpenSettings}
+        speedMenuOpen={speedMenuOpen()}
+        onToggleSpeedMenu={() => setSpeedMenuOpen(!speedMenuOpen())}
+        onSeek={handleSeek}
+        onProgressDragStart={handleProgressDragStart}
+        onProgressDragEnd={handleProgressDragEnd}
+      />
+
+      <Playlist
+        playlistState={playlistState}
+        onSelectItem={(idx) => { setPlaylistState('currentIndex', idx); handleLoadVideo(playlistState.items[idx].path); }}
+        onRemoveItem={handleRemoveFromPlaylist}
+        onClear={handleClearPlaylist}
+        onClose={() => setPlaylistState('isOpen', false)}
+      />
+
+      <Settings
+        settings={settingsState}
+        draft={settingsDraft()}
+        isOpen={settingsOpen()}
+        onClose={handleCloseSettings}
+        onSave={handleSaveSettings}
+        onDraftChange={(key, value) => setSettingsDraft(prev => ({ ...prev, [key]: value }))}
+      />
+    </div>
+  );
+}

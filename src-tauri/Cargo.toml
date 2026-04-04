@@ -1,0 +1,23 @@
+[package]
+name = "aplayer"
+version = "0.1.0"
+description = "APlayer - A Tauri Video Player"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "aplayer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"

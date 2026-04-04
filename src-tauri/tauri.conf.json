@@ -1,0 +1,47 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "APlayer",
+  "version": "1.0.0",
+  "identifier": "com.ghfuidy.aplayer",
+  "build": {
+    "frontendDist": "../src-tauri/dist",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "APlayer - 视频播放器",
+        "width": 1024,
+        "height": 700,
+        "minWidth": 640,
+        "minHeight": 480,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "assetProtocol": {
+        "scope": ["**"],
+        "enable": true
+      },
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/favicon-16x16.png",
+      "icons/favicon-32x32.png",
+      "icons/android-chrome-192x192.png",
+      "icons/favicon.ico"
+    ],
+    "windows": {
+      "wix": null
+    }
+  }
+}
