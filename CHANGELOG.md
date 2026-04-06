@@ -2,6 +2,55 @@
 
 ## [未发布]
 
+### 修复
+
+#### 框选聚焦 (Crop Focus) 变换公式重构
+- 重构变换模型，从左上角基准改为 wrapper 中心点基准
+  - 归一化坐标以 wrapper 中心为基准：`x = (sel.x - W/2) / W`
+  - 存储视频实际显示尺寸（vbW/vbH），用于精确计算 Vscale
+- 修复 scale 计算逻辑
+  - Sscale = min(origW/sel.w, origH/sel.h) — 选区填满 wrapper 所需缩放
+  - Vscale = min(vb.w/origVbW, vb.h/origVbH) — 视频显示尺寸变化比例
+  - scale = Sscale / Vscale — 最终缩放倍数
+- 修复 translate 计算逻辑
+  - 旧公式：`offset = -selTopLeft * S`（基于左上角，resize 后偏移错误）
+  - 新公式：`translate = (center - selCenter) * scale / 2`（基于中心点对齐）
+  - 除以 2 的原因：transform-origin 设为 50% 50%，偏移量相对于左上角减半
+- 修复 Vscale 计算基准
+  - 旧：基于 wrapper 尺寸变化比例（不准确，未考虑 object-fit: contain）
+  - 新：基于视频实际显示尺寸变化比例（vb.w / origVbW）
+- 移除 denormalizeSelection 函数，不再需要反归一化步骤
+- 为关键算法函数添加完整 JSDoc 注释和逐行算法说明
+
+#### 框选聚焦 (Crop Focus) 核心修复
+- 修复 `<video>` 元素缺少 `id="videoPlayer"` 导致 CSS 样式未生效
+  - 视频元素使用浏览器默认尺寸 (1280×720)，超出 wrapper 边界
+  - 添加 `id="videoPlayer"` 使 `width: 100%`, `height: 100%`, `object-fit: contain` 生效
+- 修复 `applyCropTransform` 变换公式，从中心点对齐改为对角点映射
+  - 原公式：`offset = W/2 - selCenter * S`（中心点对齐，导致偏移错误）
+  - 新公式：`offset = -selTopLeft * S`（对角点映射，选区左上角 → 变换后左上角）
+- 修复 scale 计算基准，从视频内容尺寸改为 wrapper 尺寸
+  - 原：`scale = min(vb.w/sel.w, vb.h/sel.h)`（基于视频内容，选择全部区域时 scale≠1）
+  - 新：`scale = min(W/sel.w, H/sel.h)`（基于 wrapper，选择全部区域时 scale=1）
+- 修复 `normalizeSelection` / `denormalizeSelection` 归一化基准
+  - 归一化基于视频内容区域 (vb)，确保窗口 resize 后坐标正确恢复
+  - 修复窗口 resize 后反归一化坐标错误导致的变换偏移问题
+- 修复 `handleApplyCrop` 中重复调用 `applyCropTransform` 导致 transform 叠加
+  - 移除首次直接调用，改为窗口 resize 后统一通过 `handleReapplyCrop` 应用
+- 修复 `handleReapplyCrop` 中未清除旧 transform 导致变换叠加
+  - 添加 `videoEl.style.transform = ''` 清除旧变换后再应用新变换
+- 修复 `handleClearCrop` 中 `cropSelectionNorm` 未清除导致 resize 监听器误触发
+
+#### 播放列表点击外部关闭
+- 修复 `Playlist.jsx` 中缺少 `id="playlistSidebar"` 导致无法通过 `getElementById` 获取元素
+- 修复 `setupClickOutsideListener` 中 `playlistBtn` 空值检查，避免 `TypeError` 导致 handler 静默失败
+
+#### 自动隐藏工具栏
+- 修复 `handleToggleControls` 函数，改为切换 `autoHide` 设置并立即生效
+  - 开启自动隐藏：立即启动 1 秒延迟隐藏定时器
+  - 关闭自动隐藏：立即显示工具栏并清除定时器
+- 调整鼠标离开播放器区域后的自动隐藏延迟从 1 秒改为 10 秒
+
 ### 重构
 
 #### SolidJS 前端迁移
@@ -62,12 +111,52 @@
 - `restoreCache()` 在 `cacheToFile` 开启时优先从文件加载缓存，回退到 localStorage
 - `beforeunload` 事件在 `cacheToFile` 开启时异步写入缓存文件
 
+### 代码质量
+
+#### 移除调试日志
+- 移除 `App.jsx` 中 2 处 `console.log` 调试日志
+  - `onMount` 中的初始尺寸和 crop 状态 debug 块
+  - `handleCropMouseUp` 中的 cropSelection 日志
+- 移除 `stores/index.js` 中 6 处 `console.log` 调试日志
+  - `saveCurrentState` 中的状态日志
+  - `applyRestoredCache` 中的 4 条恢复日志
+  - `adjustWindowForCrop` 中的 3 条 crop 日志
+  - `applyCropTransform` 中的详细变换参数日志
+
+#### 修复功能缺陷
+- 修复 `handleToggleControls` 闭包过期 bug
+  - 先计算 `newAutoHide = !settingsState.autoHide` 再 setState
+  - 避免读取到 setState 前的旧值导致逻辑反转
+- 添加 `handleApplyCrop` 空值守卫
+  - 在访问 `videoWrapperEl.getBoundingClientRect()` 前检查 `videoEl` 和 `videoWrapperEl` 非空
+  - 防止 DOM 未就绪时抛出 TypeError
+- 修复 `videoStates` 重新赋值破坏响应式
+  - 改用 `Object.keys().forEach(delete)` + `Object.assign()` 原地修改
+  - 避免闭包捕获旧引用导致状态不同步
+
+#### 跨平台兼容性
+- 修复 HLS m3u8 路径分隔符硬编码问题（`App.jsx` 和 `stores/index.js`）
+  - 旧：`filePath.lastIndexOf('\\')` 仅支持 Windows
+  - 新：`const sep = filePath.includes('\\') ? '\\' : '/'` 跨平台兼容
+
+#### 代码清理
+- 删除 `App.jsx` 中重复的 `// 功能:` 注释
+- 将 `loadSettings` 中的空 `catch {}` 改为带 warn 日志的 catch 块
+- 删除遗留的 `styles.css` 文件（已迁移到 `styles.less`）
+
 ### 技术细节
 
 #### 坐标系统
-- 选区坐标使用归一化坐标（0-1 百分比）存储，避免窗口 resize 后坐标失效
-- `normalizeSelection()` / `denormalizeSelection()` 在 wrapper 坐标和视频内容百分比坐标间转换
-- `getVideoBounds()` 计算视频实际内容在 wrapper 中的位置（考虑 object-fit: contain 产生的 letterbox）
+- 选区坐标使用相对于 wrapper 中心的归一化坐标（0-1 比例）存储
+- `normalizeSelection()`: 将像素坐标转换为相对于 wrapper 中心的归一化坐标，同时记录视频实际显示尺寸
+- `getVideoBounds()`: 计算视频实际内容在 wrapper 中的位置（考虑 object-fit: contain 产生的 letterbox）
+- 窗口 resize 后无需反归一化，直接使用原始归一化坐标和存储的原始尺寸恢复选区
+
+#### 变换算法
+- `applyCropTransform()`: 以 wrapper 中心为基准的 CSS transform 计算
+  - transform-origin: 50% 50%（元素中心）
+  - scale = Sscale / Vscale，其中 Sscale 为选区缩放比，Vscale 为视频显示尺寸变化比
+  - translate = (center - selCenter) * scale / 2，将选区中心对齐到 wrapper 中心
 
 #### 窗口尺寸调整
 - 使用 Tauri v2 `PhysicalSize` 构造函数：`win.setSize(new PhysicalSize(w, h))`

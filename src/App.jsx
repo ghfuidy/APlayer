@@ -5,7 +5,7 @@ import {
   loadCache, saveCache, loadCacheFromFile, saveCacheToFile,
   loadSettings as loadSettingsFn, saveSettings as saveSettingsFn,
   formatTime, computeShrunkSize, getVideoBounds,
-  normalizeSelection, denormalizeSelection, constrainSelection, getMousePos,
+  normalizeSelection, constrainSelection, getMousePos,
   applyCropTransform,
   playerState, setPlayerState,
   playlistState, setPlaylistState,
@@ -49,6 +49,10 @@ let isResizingCrop = false;   // 状态说明: 是否正在调整选区大小
 let resizeHandle = null;      // 状态说明: 当前调整大小的把手位置
 let cropSelection = null;      // 状态说明: 当前选区像素坐标
 let cropSelectionNorm = null; // 状态说明: 当前选区归一化坐标
+let cropWindowW = null;       // 状态说明: 归一化时的 wrapper 宽度
+let cropWindowH = null;       // 状态说明: 归一化时的 wrapper 高度
+let cropVbW = null;           // 状态说明: 归一化时的视频显示宽度
+let cropVbH = null;           // 状态说明: 归一化时的视频显示高度
 let cropDragStart = null;     // 状态说明: 拖动起始位置
 let cropSelectionStart = null;// 状态说明: 拖动前选区位置（用于计算偏移）
 
@@ -86,24 +90,6 @@ export default function App() {
     setupResizeListener();
     setupClickOutsideListener();
 
-    // Debug: 打印初始尺寸和 crop 状态
-    requestAnimationFrame(() => {
-      const root = document.getElementById('root');
-      const body = document.body;
-      const wrapper = videoWrapperEl;
-      const video = videoEl;
-      console.log('[DEBUG] Initial sizes:', {
-        window: { innerWidth: window.innerWidth, innerHeight: window.innerHeight },
-        body: { w: body.clientWidth, h: body.clientHeight },
-        root: root ? { w: root.clientWidth, h: root.clientHeight } : null,
-        wrapper: wrapper ? { w: wrapper.clientWidth, h: wrapper.clientHeight } : null,
-        video: video ? { w: video.clientWidth, h: video.clientHeight, style: { transform: video.style.transform, transformOrigin: video.style.transformOrigin } } : null,
-      });
-      console.log('[DEBUG] Initial crop state:', {
-        cropMode, cropApplied, cropSelection, cropSelectionNorm, targetAspectRatio,
-        storeCropState: cropState
-      });
-    });
   });
 
   onCleanup(() => {
@@ -274,16 +260,18 @@ export default function App() {
     });
   }
 
-// 功能: 设置点击外部关闭监听（速度菜单、播放列表侧边栏）
+  // 功能: 设置点击外部关闭监听（速度菜单、播放列表侧边栏）
   function setupClickOutsideListener() {
     document.addEventListener('click', (e) => {
       const speedBtn = document.getElementById('speedBtn');
       if (speedBtn && !speedBtn.contains(e.target)) {
         setSpeedMenuOpen(false);
       }
+
       const playlistEl = document.getElementById('playlistSidebar');
       const playlistBtn = document.getElementById('playlistBtn');
-      if (playlistEl?.classList.contains('show') && !playlistEl.contains(e.target) && !playlistBtn?.contains(e.target)) {
+
+      if (playlistEl?.classList.contains('show') && !playlistEl.contains(e.target) && playlistBtn && !playlistBtn.contains(e.target)) {
         setPlaylistState('isOpen', false);
       }
     });
@@ -294,13 +282,15 @@ export default function App() {
     if (cropApplied && cropSelectionNorm && videoEl && videoWrapperEl) {
       videoEl.style.transition = '';
       videoEl.style.transform = '';
-      const vb = getVideoBounds(videoEl, videoWrapperEl);
-      const currentSel = denormalizeSelection(cropSelectionNorm, vb);
-      if (currentSel) {
-        cropSelection = currentSel;
-        setCropState('selection', currentSel);
-        applyCropTransform(currentSel, videoEl, videoWrapperEl);
-      }
+      const norm = cropSelectionNorm;
+      cropSelection = {
+        x: norm.x * cropWindowW + cropWindowW / 2,
+        y: norm.y * cropWindowH + cropWindowH / 2,
+        w: norm.w * cropWindowW,
+        h: norm.h * cropWindowH
+      };
+      setCropState('selection', cropSelection);
+      applyCropTransform(cropSelection, cropWindowW, cropWindowH, cropVbW, cropVbH, videoEl, videoWrapperEl);
     }
   }
 
@@ -399,6 +389,10 @@ export default function App() {
     cropApplied = false;
     cropSelection = null;
     cropSelectionNorm = null;
+    cropWindowW = null;
+    cropWindowH = null;
+    cropVbW = null;
+    cropVbH = null;
     targetAspectRatio = null;
     lastSetSize = null;
     preCropSize = null;
@@ -420,11 +414,12 @@ export default function App() {
 
       if (filePath.endsWith('.m3u8')) {
         if (Hls.isSupported()) {
-          const dirPath = filePath.substring(0, filePath.lastIndexOf('\\'));
+          const sep = filePath.includes('\\') ? '\\' : '/';
+          const dirPath = filePath.substring(0, filePath.lastIndexOf(sep));
           const response = await fetch(assetUrl);
           let m3u8Content = await response.text();
           m3u8Content = m3u8Content.replace(/^([^#\n][^\n]*\.ts)$/gm, (match) => {
-            const localPath = dirPath + '\\' + match.replace(/\//g, '\\');
+            const localPath = dirPath + sep + match.replace(/\//g, '\\');
             return convertFileSrc(localPath);
           });
           const blob = new Blob([m3u8Content], { type: 'application/vnd.apple.mpegurl' });
@@ -600,13 +595,17 @@ export default function App() {
     }
   }
 
-// 功能: 切换控制栏显示/隐藏
-  // 功能: 切换控制栏自动隐藏模式
+// 功能: 切换控制栏自动隐藏模式
   function handleToggleControls() {
-    toggleControls();
-    // 如果关闭自动隐藏，立即显示控制栏
-    if (!settingsState.autoHide) {
+    const newAutoHide = !settingsState.autoHide;
+    setSettingsState('autoHide', newAutoHide);
+    if (!newAutoHide) {
       setControlsHidden(false);
+      clearTimeout(hideTimeout);
+    } else {
+      hideTimeout = setTimeout(() => {
+        if (!mouseOverPlayer) setControlsHidden(true);
+      }, 1000);
     }
   }
 
@@ -669,6 +668,10 @@ export default function App() {
     isResizingCrop = false;
     cropSelection = null;
     cropSelectionNorm = null;
+    cropWindowW = null;
+    cropWindowH = null;
+    cropVbW = null;
+    cropVbH = null;
     targetAspectRatio = null;
     lastSetSize = null;
     isResizingWindow = false;
@@ -760,6 +763,7 @@ export default function App() {
 
   function handleCropMouseUp() {
     removeCropListeners();
+
     if (isDrawingCrop) {
       isDrawingCrop = false;
       if (cropSelection && cropSelection.w >= 20 && cropSelection.h >= 20) {
@@ -777,11 +781,17 @@ export default function App() {
 
   function handleApplyCrop(sel) {
     if (!sel || sel.w < 20 || sel.h < 20) return;
+    if (!videoEl || !videoWrapperEl) return;
     cropApplied = true;
     cropMode = false;
     cropSelection = { ...sel };
+    const wrapperRect = videoWrapperEl.getBoundingClientRect();
     const vb = getVideoBounds(videoEl, videoWrapperEl);
-    cropSelectionNorm = normalizeSelection(sel, vb);
+    cropSelectionNorm = normalizeSelection(sel, wrapperRect, vb);
+    cropWindowW = wrapperRect.width;
+    cropWindowH = wrapperRect.height;
+    cropVbW = vb.w;
+    cropVbH = vb.h;
     setCropState({ mode: false, applied: true, selection: { ...sel }, selectionNorm: cropSelectionNorm });
 
     const win = getCurrentWindow();
@@ -798,7 +808,7 @@ export default function App() {
           handleReapplyCrop();
         });
       } else {
-        applyCropTransform(sel, videoEl, videoWrapperEl);
+        applyCropTransform(cropSelection, cropWindowW, cropWindowH, cropVbW, cropVbH, videoEl, videoWrapperEl);
       }
     });
   }
@@ -859,7 +869,7 @@ export default function App() {
       <div class="video-wrapper"
         ref={el => videoWrapperEl = el}
         onMouseEnter={() => { mouseOverPlayer = true; clearTimeout(hideTimeout); setControlsHidden(false); }}
-        onMouseLeave={() => { mouseOverPlayer = false; if (settingsState.autoHide && playerState.isPlaying) { hideTimeout = setTimeout(() => setControlsHidden(true), 1000); } }}
+        onMouseLeave={() => { mouseOverPlayer = false; if (settingsState.autoHide && playerState.isPlaying) { hideTimeout = setTimeout(() => setControlsHidden(true), 10000); } }}
         onMouseMove={(e) => { if (cropMode || cropApplied) handleCropMouseMove(e); }}
         onMouseUp={() => { if (cropMode || cropApplied) handleCropMouseUp(); }}
         onDragOver={handleDragOver}

@@ -9,7 +9,7 @@ import { For } from 'solid-js';
 //   onClose() - 关闭侧边栏回调
 export default function Playlist(props) {
   return (
-    <div class="playlist-sidebar" classList={{ show: props.playlistState.isOpen }}>
+    <div class="playlist-sidebar" id="playlistSidebar" classList={{ show: props.playlistState.isOpen }}>
       <div class="playlist-header">
         <div class="playlist-header-left">
           <button class="playlist-back-btn" title="返回" onClick={props.onClose}>←</button>

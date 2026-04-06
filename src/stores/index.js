@@ -116,7 +116,8 @@ function loadSettings() {
             setSettingsState('seekBackwardStep', Math.max(5, Math.min(300, parsed.seekBackwardStep || 5)));
             setSettingsState('cacheToFile', !!parsed.cacheToFile);
         }
-    } catch {
+    } catch (err) {
+        console.warn('加载设置失败:', err);
     }
 }
 
@@ -157,7 +158,17 @@ function formatTime(seconds) {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
-// 功能: 根据目标宽高比计算缩放后的窗口尺寸（用于裁剪后窗口适配）
+/**
+ * 根据目标宽高比计算缩放后的窗口尺寸（用于裁剪后窗口适配）
+ *
+ * 保持目标宽高比不变，将窗口缩小到最大可能的尺寸（仅缩小不放大），
+ * 同时确保不低于最小尺寸限制（640x480）。
+ *
+ * @param {number} currentW - 当前窗口宽度
+ * @param {number} currentH - 当前窗口高度
+ * @param {number} targetRatio - 目标宽高比（选区宽度/高度）
+ * @returns {Object} 新的窗口尺寸 { w, h }
+ */
 function computeShrunkSize(currentW, currentH, targetRatio) {
     const currentRatio = currentW / currentH;
     let newW, newH;
@@ -173,25 +184,33 @@ function computeShrunkSize(currentW, currentH, targetRatio) {
     return { w: newW, h: newH };
 }
 
-// 功能: 计算视频在容器内的实际显示区域（考虑object-fit:contain）
-// 返回: {x, y, w, h} - 视频显示区域的像素坐标和尺寸
+/**
+ * 计算视频在容器内的实际显示区域（考虑 object-fit: contain）
+ *
+ * 视频使用 object-fit: contain 时，会保持宽高比完整显示在容器内，
+ * 可能产生 letterbox（黑边）。本函数计算视频内容在容器中的实际像素位置和尺寸。
+ *
+ * @param {HTMLVideoElement} videoEl - 视频元素
+ * @param {HTMLElement} videoWrapperEl - 视频容器元素
+ * @returns {Object} 视频实际显示区域 { x, y, w, h }，单位为像素
+ */
 function getVideoBounds(videoEl, videoWrapperEl) {
     const wrapperRect = videoWrapperEl.getBoundingClientRect();
-    
+
     const intrinsicW = videoEl.videoWidth || 0;
     const intrinsicH = videoEl.videoHeight || 0;
-    
+
     let containedW = 0, containedH = 0, offsetX = 0, offsetY = 0;
     if (intrinsicW > 0 && intrinsicH > 0) {
-        // 关键处理: 使用Math.min计算缩放比例，实现object-fit:contain效果
-// 取容器与视频宽高比中较小的值，确保视频完全放入容器
-const scale = Math.min(wrapperRect.width / intrinsicW, wrapperRect.height / intrinsicH);
+        // object-fit: contain 缩放比例：取容器与视频宽高比中较小的值
+        const scale = Math.min(wrapperRect.width / intrinsicW, wrapperRect.height / intrinsicH);
         containedW = intrinsicW * scale;
         containedH = intrinsicH * scale;
+        // 居中偏移
         offsetX = (wrapperRect.width - containedW) / 2;
         offsetY = (wrapperRect.height - containedH) / 2;
     }
-    
+
     return {
         x: offsetX,
         y: offsetY,
@@ -200,29 +219,29 @@ const scale = Math.min(wrapperRect.width / intrinsicW, wrapperRect.height / intr
     };
 }
 
-// 功能: 将像素坐标的选区转换为归一化坐标（0-1比例），用于窗口大小变化后恢复选区
-// 关键处理: 减去视频区域偏移量后除以视频区域尺寸，得到0-1的比例值
-function normalizeSelection(sel, videoBounds) {
-    const vb = videoBounds;
-    if (vb.w <= 0 || vb.h <= 0) return null;
+/**
+ * 将像素坐标的选区转换为相对于 wrapper 中心的归一化坐标（0-1比例）
+ *
+ * 选区坐标以 wrapper 中心为基准，窗口 resize 后可通过原始 wrapper 尺寸恢复像素坐标。
+ * 同时记录视频实际显示尺寸（vbW/vbH），用于计算 Vscale。
+ *
+ * @param {Object} sel - 选区像素坐标 { x, y, w, h }
+ * @param {DOMRect} wrapperRect - 视频容器的 getBoundingClientRect()
+ * @param {Object} videoBounds - 视频在容器中的实际显示区域 { x, y, w, h }
+ * @returns {Object|null} 归一化坐标 { x, y, w, h, vbW, vbH }，视频无效时返回 null
+ */
+function normalizeSelection(sel, wrapperRect, videoBounds) {
+    const W = wrapperRect.width, H = wrapperRect.height;
     return {
-        x: (sel.x - vb.x) / vb.w,
-        y: (sel.y - vb.y) / vb.h,
-        w: sel.w / vb.w,
-        h: sel.h / vb.h
-    };
-}
-
-// 功能: 将归一化坐标（0-1比例）转换回像素坐标，用于窗口调整后恢复选区显示
-// 关键处理: 归一化值乘以视频区域尺寸，再加上视频区域偏移量
-function denormalizeSelection(selNorm, videoBounds) {
-    const vb = videoBounds;
-    if (vb.w <= 0 || vb.h <= 0) return null;
-    return {
-        x: selNorm.x * vb.w + vb.x,
-        y: selNorm.y * vb.h + vb.y,
-        w: selNorm.w * vb.w,
-        h: selNorm.h * vb.h
+        // 选区左上角相对于 wrapper 中心的归一化偏移
+        x: (sel.x - W / 2) / W,
+        y: (sel.y - H / 2) / H,
+        // 选区宽高相对于 wrapper 的比例
+        w: sel.w / W,
+        h: sel.h / H,
+        // 视频实际显示尺寸，用于计算 Vscale
+        vbW: videoBounds.w,
+        vbH: videoBounds.h
     };
 }
 
@@ -313,8 +332,6 @@ function saveCurrentState(currentPath, updates = null) {
             videoStates[path][key] = value;
         }
     }
-    
-    console.log('[DEBUG] saveCurrentState:', path, JSON.stringify(videoStates[path]));
 }
 
 // 功能: 保存所有播放列表和视频状态到缓存（localStorage和可选的文件）
@@ -351,16 +368,13 @@ function restoreCache(loadVideoFn) {
 
 // 功能: 将缓存数据应用到播放列表状态（内部函数，由restoreCache调用）
 function applyRestoredCache(cache, loadVideoFn) {
-    console.log('[DEBUG] restoreCache:', JSON.stringify(cache));
     const restoredPlaylist = cache.playlist || [];
-    videoStates = cache.videoStates || {};
-    console.log('[DEBUG] 恢复播放列表:', restoredPlaylist);
-    console.log('[DEBUG] 恢复视频状态:', JSON.stringify(videoStates));
+    Object.keys(videoStates).forEach(k => delete videoStates[k]);
+    Object.assign(videoStates, cache.videoStates || {});
     setPlaylistState('items', restoredPlaylist);
     
     if (restoredPlaylist.length > 0 && cache.currentIndex >= 0) {
         const idx = Math.min(cache.currentIndex, restoredPlaylist.length - 1);
-        console.log('[DEBUG] 恢复到索引:', idx);
         setPlaylistState('currentIndex', idx);
         if (loadVideoFn) {
             loadVideoFn(restoredPlaylist[idx].path, true);
@@ -416,13 +430,14 @@ async function loadVideo(filePath, videoEl, videoWrapperEl, restoreState = false
 
         if (filePath.endsWith('.m3u8')) {
             if (Hls.isSupported()) {
-                const dirPath = filePath.substring(0, filePath.lastIndexOf('\\'));
+                const sep = filePath.includes('\\') ? '\\' : '/';
+                const dirPath = filePath.substring(0, filePath.lastIndexOf(sep));
                 
                 const response = await fetch(assetUrl);
                 let m3u8Content = await response.text();
                 
                 m3u8Content = m3u8Content.replace(/^([^#\n][^\n]*\.ts)$/gm, (match) => {
-                    const localPath = dirPath + '\\' + match.replace(/\//g, '\\');
+                    const localPath = dirPath + sep + match.replace(/\//g, '\\');
                     const absoluteUrl = convertFileSrc(localPath);
                     console.log('[HLS] 转换路径:', match, '->', absoluteUrl);
                     return absoluteUrl;
@@ -600,19 +615,8 @@ function adjustWindowForCrop(sel, cropStateObj) {
 
         const { w: newW, h: newH } = computeShrunkSize(window.innerWidth, window.innerHeight, selRatio);
 
-        console.log('[CROP] adjustWindowForCrop: START', {
-            selection: sel,
-            currentSize: { w: window.innerWidth, h: window.innerHeight },
-            selectionRatio: selRatio,
-            newSize: { w: newW, h: newH },
-            willResize: (newW < window.innerWidth || newH < window.innerHeight)
-        });
-
         if (newW < window.innerWidth || newH < window.innerHeight) {
-            console.log('[CROP] adjustWindowForCrop: calling setSize', { w: newW, h: newH });
-            win.setSize(new PhysicalSize(newW, newH)).then(() => {
-                console.log('[CROP] adjustWindowForCrop: setSize completed');
-            });
+            win.setSize(new PhysicalSize(newW, newH));
         }
         
         invoke('log_message', { level: 'info', message: `窗口调整: ${window.innerWidth}x${window.innerHeight} -> ${newW}x${newH}, ratio=${selRatio}` });
@@ -622,43 +626,93 @@ function adjustWindowForCrop(sel, cropStateObj) {
     }
 }
 
-// 功能: 应用CSS变换实现视频裁剪聚焦效果（内部函数）
-function applyCropTransform(sel, videoEl, videoWrapperEl) {
+/**
+ * 应用CSS变换实现视频裁剪聚焦效果
+ *
+ * 通过 CSS transform (scale + translate) 将用户框选的选区放大并居中到播放窗口。
+ * 变换以 wrapper 中心为基准，确保窗口 resize 后选区内容始终正确居中。
+ *
+ * 算法说明：
+ * 1. 选区中心 (sCx, sCy)：选区矩形的中心点坐标
+ * 2. wrapper 中心 (cX, cY)：归一化时的 wrapper 中心点
+ * 3. Sscale（选区缩放比）= min(origW/sel.w, origH/sel.h)
+ *    - 选区填满 wrapper 所需的缩放倍数
+ *    - 使用原始 wrapper 尺寸，因为选区是在原始窗口下绘制的
+ * 4. Vscale（视频缩放比）= min(vb.w/origVbW, vb.h/origVbH)
+ *    - 视频实际显示尺寸的变化比例
+ *    - 反映窗口 resize 后 object-fit: contain 产生的缩放变化
+ * 5. scale（最终变换比）= Sscale / Vscale
+ *    - 综合选区缩放和视频缩放，得到最终需要的 CSS scale
+ * 6. translate（平移偏移）= (center - selCenter) * scale / 2
+ *    - 将选区中心对齐到 wrapper 中心
+ *    - 除以 2 的原因：transform-origin 设为 50% 50%，
+ *      CSS transform 的 translate 是相对于元素自身的偏移，
+ *      由于变换原点在中心而非左上角，偏移量需要减半
+ *
+ * @param {Object} sel - 原始像素坐标选区 { x, y, w, h }
+ * @param {number} origW - 归一化时的 wrapper 宽度
+ * @param {number} origH - 归一化时的 wrapper 高度
+ * @param {number} origVbW - 归一化时的视频实际显示宽度
+ * @param {number} origVbH - 归一化时的视频实际显示高度
+ * @param {HTMLVideoElement} videoEl - 视频元素
+ * @param {HTMLElement} videoWrapperEl - 视频容器元素
+ */
+function applyCropTransform(sel, origW, origH, origVbW, origVbH, videoEl, videoWrapperEl) {
     if (!sel || sel.w < 20 || sel.h < 20) return;
 
+    // 获取当前容器尺寸（可能因窗口 resize 而变化）
     const wrapperRect = videoWrapperEl.getBoundingClientRect();
     const W = wrapperRect.width;
     const H = wrapperRect.height;
+    // 获取当前视频实际显示区域（object-fit: contain 效果）
     const vb = getVideoBounds(videoEl, videoWrapperEl);
 
-    const scaleX = W / sel.w;
-    const scaleY = H / sel.h;
-    const S = Math.min(scaleX, scaleY);
+    // 选区中心点坐标
+    const sCx = sel.x + sel.w / 2;
+    const sCy = sel.y + sel.h / 2;
+    // wrapper 中心点坐标（归一化时的原始中心）
+    const cX = origW / 2;
+    const cY = origH / 2;
 
-    const offsetX = -sel.x * S + vb.x;
-    const offsetY = -sel.y * S + vb.y;
+    // Sscale: 选区填满原始 wrapper 所需的缩放倍数
+    const Sscale = Math.min(origW / sel.w, origH / sel.h);
+    // Vscale: 视频实际显示尺寸的变化比例
+    const Vscale = Math.min(vb.w / origVbW, vb.h / origVbH);
+    // 最终变换缩放倍数：综合选区缩放和视频缩放
+    const scale = Sscale / Vscale;
 
-    const finalW = sel.w * S;
-    const finalH = sel.h * S;
+    // 平移偏移：将选区中心对齐到 wrapper 中心
+    // 除以 2 是因为 transform-origin 在中心，translate 偏移量减半
+    const translateX = (cX - sCx) * scale / 2;
+    const translateY = (cY - sCy) * scale / 2;
 
-    console.log('[CROP] 选区: 起始点(' + sel.x + ',' + sel.y + ') 结束点(' + (sel.x+sel.w) + ',' + (sel.y+sel.h) + '), scale=' + S + ', 偏移X=' + offsetX + ', 偏移Y=' + offsetY + ', 变换后区域: ' + finalW + 'x' + finalH);
-
-    videoEl.style.transformOrigin = '0 0';
-    videoEl.style.transform = `translate(${offsetX}px, ${offsetY}px) scale(${S})`;
+    // 变换原点设为元素中心，确保缩放以中心为基准
+    videoEl.style.transformOrigin = '50% 50%';
+    videoEl.style.transform = `translate(${translateX}px, ${translateY}px) scale(${scale})`;
 }
 
-// 功能: 应用裁剪选区（保存选区、归一化、调整窗口）
+/**
+ * 应用裁剪选区（保存选区、归一化、调整窗口）
+ *
+ * 完整的框选聚焦应用流程：归一化选区坐标 → 应用 CSS 变换 → 调整窗口尺寸。
+ * 供外部直接调用（非 App.jsx 中的 handleApplyCrop）。
+ *
+ * @param {Object} sel - 选区像素坐标 { x, y, w, h }
+ * @param {HTMLVideoElement} videoEl - 视频元素
+ * @param {HTMLElement} videoWrapperEl - 视频容器元素
+ */
 function applyCrop(sel, videoEl, videoWrapperEl) {
     if (!sel || sel.w < 20 || sel.h < 20) return;
 
     setCropState('selection', { ...sel });
     setCropState('applied', true);
 
+    const wrapperRect = videoWrapperEl.getBoundingClientRect();
     const vb = getVideoBounds(videoEl, videoWrapperEl);
-    const norm = normalizeSelection(sel, vb);
+    const norm = normalizeSelection(sel, wrapperRect, vb);
     setCropState('selectionNorm', norm);
 
-    applyCropTransform(sel, videoEl, videoWrapperEl);
+    applyCropTransform(sel, wrapperRect.width, wrapperRect.height, vb.w, vb.h, videoEl, videoWrapperEl);
 
     invoke('log_message', { level: 'info', message: `框选应用: sel=${JSON.stringify(sel)}, norm=${JSON.stringify(norm)}` });
     adjustWindowForCrop(sel);
@@ -721,7 +775,6 @@ export {
     computeShrunkSize,
     getVideoBounds,
     normalizeSelection,
-    denormalizeSelection,
     constrainSelection,
     getMousePos,
     
