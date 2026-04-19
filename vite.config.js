@@ -8,6 +8,7 @@ export default defineConfig({
   build: {
     outDir: resolve(__dirname, 'src-tauri/dist'),
     emptyOutDir: true,
+    sourcemap: true,
   },
   css: {
     preprocessorOptions: {

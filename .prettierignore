@@ -1,0 +1,23 @@
+# Ignore generated files
+dist/
+build/
+target/
+node_modules/
+
+# Ignore config files that should not be formatted
+*.lock
+package-lock.json
+yarn.lock
+
+# Ignore binary files
+*.bin
+*.exe
+*.dll
+
+# Ignore logs
+*.log
+
+# Tauri specific
+src-tauri/target/
+src-tauri/debug/
+src-tauri/release/

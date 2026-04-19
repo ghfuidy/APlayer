@@ -56,6 +56,16 @@ const [uiState, setUiState] = createStore({
 
 let videoStates = {};
 
+// 功能: 获取videoStates引用（用于外部直接读写）
+function getVideoStates() {
+    return videoStates;
+}
+
+// 功能: 清空videoStates（用于清空播放列表时）
+function clearVideoStates() {
+    videoStates = {};
+}
+
 // 功能: 从localStorage加载播放记录缓存
 function loadCache() {
     try {
@@ -162,7 +172,6 @@ function formatTime(seconds) {
  * 根据目标宽高比计算缩放后的窗口尺寸（用于裁剪后窗口适配）
  *
  * 保持目标宽高比不变，将窗口缩小到最大可能的尺寸（仅缩小不放大），
- * 同时确保不低于最小尺寸限制（640x480）。
  *
  * @param {number} currentW - 当前窗口宽度
  * @param {number} currentH - 当前窗口高度
@@ -179,8 +188,6 @@ function computeShrunkSize(currentW, currentH, targetRatio) {
         newW = currentW;
         newH = Math.round(currentW / targetRatio);
     }
-    newW = Math.max(640, newW);
-    newH = Math.max(480, newH);
     return { w: newW, h: newH };
 }
 
@@ -308,7 +315,7 @@ function removeFromPlaylist(index) {
 function clearPlaylist(videoEl) {
     setPlaylistState('items', []);
     setPlaylistState('currentIndex', -1);
-    videoStates = {};
+    clearVideoStates();
     if (videoEl) {
         videoEl.src = '';
     }
@@ -683,8 +690,10 @@ function applyCropTransform(sel, origW, origH, origVbW, origVbH, videoEl, videoW
 
     // 平移偏移：将选区中心对齐到 wrapper 中心
     // 除以 2 是因为 transform-origin 在中心，translate 偏移量减半
-    const translateX = (cX - sCx) * scale / 2;
-    const translateY = (cY - sCy) * scale / 2;
+    const translateX = (cX - sCx) * scale;
+    const translateY = (cY - sCy) * scale;
+
+    console.log(`[原始窗口]${origW}, ${origH}, [变换后窗口大小]${W}, ${H}, [选区大小] x: ${sel.x}, y: ${sel.y}, w: ${sel.w}, h: ${sel.h}, [裁剪变换] Sscale=${Sscale}, Vscale=${Vscale}, final scale=${scale}, translateX=${translateX}, translateY=${translateY}`);
 
     // 变换原点设为元素中心，确保缩放以中心为基准
     videoEl.style.transformOrigin = '50% 50%';
@@ -799,5 +808,8 @@ export {
     applyCropTransform,
     applyCrop,
     clearCrop,
-    toggleCropMode
+    toggleCropMode,
+    
+    getVideoStates,
+    clearVideoStates
 };

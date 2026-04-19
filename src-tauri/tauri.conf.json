@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "APlayer - 视频播放器",
-        "width": 1024,
-        "height": 700,
-        "minWidth": 640,
-        "minHeight": 480,
+        "width": 1280,
+        "height": 720,
+        "minWidth": 20,
+        "minHeight": 20,
         "resizable": true,
         "fullscreen": false,
         "center": true,

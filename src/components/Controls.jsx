@@ -1,4 +1,5 @@
 import { createSignal, createEffect, onCleanup } from 'solid-js';
+import { formatTime } from '../stores';
 
 // 功能: 播放控制栏组件
 // Props:
@@ -27,18 +28,6 @@ export default function Controls(props) {
       onCleanup(() => document.removeEventListener('click', handleClickOutside));
     }
   });
-
-  // 功能: 格式化时间显示（秒->HH:MM:SS或MM:SS）
-  const formatTime = (seconds) => {
-    if (isNaN(seconds)) return '00:00';
-    const hrs = Math.floor(seconds / 3600);
-    const mins = Math.floor((seconds % 3600) / 60);
-    const secs = Math.floor(seconds % 60);
-    if (hrs > 0) {
-      return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-    }
-    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-  };
 
   const speedOptions = [0.5, 0.75, 1, 1.25, 1.5, 2];
 

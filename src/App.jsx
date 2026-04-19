@@ -1,30 +1,30 @@
 import { createSignal, onMount, onCleanup } from 'solid-js';
 import Hls from 'hls.js';
 import {
-  CACHE_KEY, SETTINGS_KEY, CACHE_FILE, SAVE_THROTTLE_MS,
-  loadCache, saveCache, loadCacheFromFile, saveCacheToFile,
+  loadCache, loadCacheFromFile,
   loadSettings as loadSettingsFn, saveSettings as saveSettingsFn,
-  formatTime, computeShrunkSize, getVideoBounds,
+  computeShrunkSize, getVideoBounds,
   normalizeSelection, constrainSelection, getMousePos,
   applyCropTransform,
   playerState, setPlayerState,
   playlistState, setPlaylistState,
   settingsState, setSettingsState,
   cropState, setCropState,
+  getVideoStates,
+  throttleSave, saveAllCache,
+  open,
+  addToPlaylist,
 } from './stores';
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
 const { PhysicalSize } = window.__TAURI__.dpi;
+const { listen } = window.__TAURI__.event;
 import Controls from './components/Controls';
 import Playlist from './components/Playlist';
 import Settings from './components/Settings';
 import CropOverlay from './components/CropOverlay';
 
-// 状态说明: 视频状态缓存（内存中，每个视频的播放位置、音量、速度等）
-const videoStates = {};
-// 功能: 节流保存最后执行时间（避免频繁保存缓存）
-let lastSaveTime = 0;
 // 功能: 控制栏自动隐藏定时器
 let hideTimeout = null;
 // 功能: 鼠标是否在播放器区域内
@@ -90,6 +90,41 @@ export default function App() {
     setupResizeListener();
     setupClickOutsideListener();
 
+    // Tauri v2 拖拽事件监听
+    let unlistenDragEnter, unlistenDragOver, unlistenDragLeave, unlistenDrop;
+    
+    listen('tauri://drag-enter', () => {
+      setIsDraggingOver(true);
+    }).then(fn => unlistenDragEnter = fn);
+    
+    listen('tauri://drag-over', () => {
+      setIsDraggingOver(true);
+    }).then(fn => unlistenDragOver = fn);
+    
+    listen('tauri://drag-leave', () => {
+      setIsDraggingOver(false);
+    }).then(fn => unlistenDragLeave = fn);
+    
+    listen('tauri://drag-drop', async (event) => {
+      setIsDraggingOver(false);
+      
+      // Tauri v2: 从事件.payload.paths 获取文件路径
+      const paths = event.payload?.paths || [];
+      if (paths.length > 0) {
+        addToPlaylist(paths);
+        const startIdx = playlistState.items.length - paths.length;
+        handleLoadVideo(playlistState.items[startIdx].path);
+      }
+    }).then(fn => unlistenDrop = fn);
+
+    // 清理函数
+    onCleanup(() => {
+      if (unlistenDragEnter) unlistenDragEnter();
+      if (unlistenDragOver) unlistenDragOver();
+      if (unlistenDragLeave) unlistenDragLeave();
+      if (unlistenDrop) unlistenDrop();
+    });
+
   });
 
   onCleanup(() => {
@@ -114,8 +149,8 @@ export default function App() {
       setPlayerState('isPlaying', false);
       clearTimeout(hideTimeout);
       setControlsHidden(false);
-      handleSaveCurrentState();
-      handleSaveAllCache();
+      saveCurrentStateOnly();
+      saveAllCache();
     });
 
     videoEl.addEventListener('timeupdate', () => {
@@ -127,18 +162,16 @@ export default function App() {
           progressBar.value = value;
           progressBar.style.setProperty('--progress', `${value}%`);
         }
-        updateTimeDisplay();
-        throttledSave(() => saveCurrentStateOnly({ currentTime: videoEl.currentTime }));
+        throttleSave(() => saveCurrentStateOnly({ currentTime: videoEl.currentTime }));
       }
     });
 
     videoEl.addEventListener('loadedmetadata', () => {
       if (cropMode || cropApplied) handleClearCrop();
       setPlayerState({ duration: videoEl.duration, hasVideo: true });
-      updateTimeDisplay();
 
       const currentPath = playlistState.items[playlistState.currentIndex]?.path;
-      const state = videoStates[currentPath];
+      const state = getVideoStates()[currentPath];
       if (state?.currentTime && state.currentTime > 0) {
         videoEl.currentTime = state.currentTime;
         const progress = (state.currentTime / videoEl.duration) * 100;
@@ -187,7 +220,7 @@ export default function App() {
           if (videoEl?.duration) {
             videoEl.currentTime = Math.max(0, videoEl.currentTime - settingsState.seekBackwardStep);
             saveCurrentStateOnly({ currentTime: videoEl.currentTime });
-            throttledSave(handleSaveAllCache);
+            throttleSave(saveAllCache);
           }
           break;
         case 'ArrowRight':
@@ -195,7 +228,7 @@ export default function App() {
           if (videoEl?.duration) {
             videoEl.currentTime = Math.min(videoEl.duration, videoEl.currentTime + settingsState.seekForwardStep);
             saveCurrentStateOnly({ currentTime: videoEl.currentTime });
-            throttledSave(handleSaveAllCache);
+            throttleSave(saveAllCache);
           }
           break;
         case 'ArrowUp':
@@ -205,7 +238,7 @@ export default function App() {
             videoEl.volume = newVol / 100;
             setPlayerState({ volume: newVol, isMuted: newVol === 0 });
             saveCurrentStateOnly({ volume: newVol });
-            throttledSave(handleSaveAllCache);
+            throttleSave(saveAllCache);
           }
           break;
         case 'ArrowDown':
@@ -215,7 +248,7 @@ export default function App() {
             videoEl.volume = newVol / 100;
             setPlayerState({ volume: newVol, isMuted: newVol === 0 });
             saveCurrentStateOnly({ volume: newVol });
-            throttledSave(handleSaveAllCache);
+            throttleSave(saveAllCache);
           }
           break;
         case 'KeyM':
@@ -271,7 +304,10 @@ export default function App() {
       const playlistEl = document.getElementById('playlistSidebar');
       const playlistBtn = document.getElementById('playlistBtn');
 
-      if (playlistEl?.classList.contains('show') && !playlistEl.contains(e.target) && playlistBtn && !playlistBtn.contains(e.target)) {
+      // 检查是否点击的是删除按钮
+      const isRemoveButton = e.target.closest('.playlist-item-remove');
+      
+      if (playlistEl?.classList.contains('show') && !playlistEl.contains(e.target) && playlistBtn && !playlistBtn.contains(e.target) && !isRemoveButton) {
         setPlaylistState('isOpen', false);
       }
     });
@@ -298,6 +334,7 @@ export default function App() {
   function saveCurrentStateOnly(updates = null) {
     const currentPath = playlistState.items[playlistState.currentIndex]?.path;
     if (!currentPath) return;
+    const videoStates = getVideoStates();
     if (!videoStates[currentPath]) videoStates[currentPath] = {};
     if (updates) {
       for (const [key, value] of Object.entries(updates)) {
@@ -306,44 +343,12 @@ export default function App() {
     }
   }
 
-// 功能: 保存当前视频状态（封装调用saveCurrentStateOnly）
-  function handleSaveCurrentState(updates = null) {
-    saveCurrentStateOnly(updates);
-  }
-
 // 功能: 保存所有播放列表和视频状态到缓存（localStorage和文件）
-  function handleSaveAllCache() {
-    const cacheData = {
-      playlist: playlistState.items,
-      currentIndex: playlistState.currentIndex,
-      videoStates,
-    };
-    saveCache(cacheData);
-    if (settingsState.cacheToFile) {
-      saveCacheToFile(cacheData);
-    }
-  }
+  // 使用 stores 的 saveAllCache 函数
 
 // 功能: 页面卸载前保存缓存（beforeunload事件处理）
   function handleBeforeUnload() {
-    handleSaveAllCache();
-  }
-
-// 功能: 节流保存函数（1秒间隔，避免频繁写入存储）
-  function throttledSave(saveFn) {
-    const now = Date.now();
-    if (now - lastSaveTime >= SAVE_THROTTLE_MS) {
-      lastSaveTime = now;
-      saveFn();
-    }
-  }
-
-// 功能: 更新页面时间显示（当前时间和总时长）
-  function updateTimeDisplay() {
-    const currentTimeEl = document.getElementById('currentTime');
-    const durationEl = document.getElementById('duration');
-    if (currentTimeEl) currentTimeEl.textContent = formatTime(videoEl?.currentTime || 0);
-    if (durationEl) durationEl.textContent = formatTime(videoEl?.duration || 0);
+    saveAllCache();
   }
 
 // 功能: 应用启动时恢复播放列表和视频状态缓存
@@ -368,6 +373,8 @@ export default function App() {
 // 功能: 将缓存数据应用到播放列表和视频状态
   function applyRestoredCache(cache) {
     const restoredPlaylist = cache.playlist || [];
+    const videoStates = getVideoStates();
+    Object.keys(videoStates).forEach(k => delete videoStates[k]);
     Object.assign(videoStates, cache.videoStates || {});
     setPlaylistState({ items: restoredPlaylist, currentIndex: cache.currentIndex >= 0 ? cache.currentIndex : -1 });
     if (restoredPlaylist.length > 0 && cache.currentIndex >= 0) {
@@ -409,17 +416,18 @@ export default function App() {
         hlsInstance = null;
       }
 
-      const videoInfo = await invoke('get_video_path', { path: filePath });
-      const assetUrl = convertFileSrc(filePath);
+      // 规范化路径：将反斜杠转换为正斜杠（Windows路径兼容）
+      const normalizedPath = filePath.replace(/\\/g, '/');
+      const videoInfo = await invoke('get_video_path', { path: normalizedPath });
+      const assetUrl = convertFileSrc(normalizedPath);
 
-      if (filePath.endsWith('.m3u8')) {
+      if (normalizedPath.endsWith('.m3u8')) {
         if (Hls.isSupported()) {
-          const sep = filePath.includes('\\') ? '\\' : '/';
-          const dirPath = filePath.substring(0, filePath.lastIndexOf(sep));
+          const dirPath = normalizedPath.substring(0, normalizedPath.lastIndexOf('/'));
           const response = await fetch(assetUrl);
           let m3u8Content = await response.text();
           m3u8Content = m3u8Content.replace(/^([^#\n][^\n]*\.ts)$/gm, (match) => {
-            const localPath = dirPath + sep + match.replace(/\//g, '\\');
+            const localPath = dirPath + '/' + match;
             return convertFileSrc(localPath);
           });
           const blob = new Blob([m3u8Content], { type: 'application/vnd.apple.mpegurl' });
@@ -443,7 +451,7 @@ export default function App() {
 
       setPlayerState('videoTitle', videoInfo.name);
 
-      const state = videoStates[filePath];
+      const state = getVideoStates()[filePath];
       if (state) {
         if (state.volume !== undefined) {
           videoEl.volume = state.volume / 100;
@@ -462,40 +470,33 @@ export default function App() {
   }
 
 // 功能: 打开文件选择对话框并加载选中的视频
-  function handleOpenFile() {
-    invoke('plugin:dialog|open', {
-      multiple: true,
-      filters: [{
-        name: 'Video',
-        extensions: ['mp4', 'webm', 'ogg', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'm3u8']
-      }]
-    }).then(selected => {
+  async function handleOpenFile() {
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [{
+          name: 'Video',
+          extensions: ['mp4', 'webm', 'ogg', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'm3u8']
+        }]
+      });
+      
       if (selected) {
         const files = Array.isArray(selected) ? selected : [selected];
         if (files.length > 0) {
-          handleAddToPlaylist(files);
+          addToPlaylist(files);
           const startIdx = playlistState.items.length - files.length;
           handleLoadVideo(playlistState.items[startIdx].path);
         }
       }
-    });
-  }
-
-// 功能: 将文件添加到播放列表（去重后追加）
-  function handleAddToPlaylist(files) {
-    files.forEach(filePath => {
-      const name = filePath.split(/[\\/]/).pop();
-      if (!playlistState.items.some(item => item.path === filePath)) {
-        setPlaylistState('items', prev => [...prev, { path: filePath, name }]);
-      }
-    });
-    throttledSave(handleSaveAllCache);
+    } catch (err) {
+      await invoke('log_message', { level: 'error', message: `打开文件错误: ${err}` });
+    }
   }
 
 // 功能: 从播放列表移除指定索引的视频项
   function handleRemoveFromPlaylist(index) {
     const removedPath = playlistState.items[index]?.path;
-    if (removedPath) delete videoStates[removedPath];
+    if (removedPath) delete getVideoStates()[removedPath];
 
     const newItems = [...playlistState.items];
     newItems.splice(index, 1);
@@ -514,16 +515,17 @@ export default function App() {
     } else if (playlistState.currentIndex > index) {
       setPlaylistState('currentIndex', prev => prev - 1);
     }
-    handleSaveAllCache();
+    saveAllCache();
   }
 
 // 功能: 清空播放列表
   function handleClearPlaylist() {
     setPlaylistState({ items: [], currentIndex: -1 });
+    const videoStates = getVideoStates();
     Object.keys(videoStates).forEach(k => delete videoStates[k]);
     if (videoEl) videoEl.src = '';
     setPlayerState({ videoTitle: '未加载视频', hasVideo: false });
-    handleSaveAllCache();
+    saveAllCache();
   }
 
 // 功能: 播放下一首（播放列表中当前视频的下一个）
@@ -563,9 +565,8 @@ export default function App() {
         progressBar.value = 0;
         progressBar.style.setProperty('--progress', '0%');
       }
-      updateTimeDisplay();
       saveCurrentStateOnly({ currentTime: 0 });
-      handleSaveAllCache();
+      saveAllCache();
     }
   }
 
@@ -616,7 +617,7 @@ export default function App() {
     videoEl.muted = value === 0;
     setPlayerState({ volume: value, isMuted: value === 0 });
     saveCurrentStateOnly({ volume: value });
-    throttledSave(handleSaveAllCache);
+    throttleSave(saveAllCache);
   }
 
 // 功能: 设置播放速度并保存到当前视频状态
@@ -634,7 +635,7 @@ export default function App() {
     if (!videoEl?.duration) return;
     videoEl.currentTime = (value / 100) * videoEl.duration;
     saveCurrentStateOnly({ currentTime: videoEl.currentTime });
-    handleSaveAllCache();
+    saveAllCache();
   }
 
 // 功能: 进度条拖动开始（标记正在拖动，避免timeupdate更新进度）
@@ -841,29 +842,6 @@ export default function App() {
     handleCloseSettings();
   }
 
-  function handleDragOver(e) {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDraggingOver(true);
-  }
-
-  function handleDragLeave(e) {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDraggingOver(false);
-  }
-
-  async function handleDrop(e) {
-    e.preventDefault();
-    setIsDraggingOver(false);
-    const paths = e.dataTransfer?.files ? Array.from(e.dataTransfer.files).map(f => f.path || f.name) : [];
-    if (paths.length > 0) {
-      handleAddToPlaylist(paths);
-      const startIdx = playlistState.items.length - paths.length;
-      handleLoadVideo(playlistState.items[startIdx].path);
-    }
-  }
-
   return (
     <div class="player-container">
       <div class="video-wrapper"
@@ -872,9 +850,6 @@ export default function App() {
         onMouseLeave={() => { mouseOverPlayer = false; if (settingsState.autoHide && playerState.isPlaying) { hideTimeout = setTimeout(() => setControlsHidden(true), 10000); } }}
         onMouseMove={(e) => { if (cropMode || cropApplied) handleCropMouseMove(e); }}
         onMouseUp={() => { if (cropMode || cropApplied) handleCropMouseUp(); }}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
         classList={{ 'drag-over': isDraggingOver() }}
       >
         <video
