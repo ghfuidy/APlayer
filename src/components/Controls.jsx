@@ -56,6 +56,7 @@ export default function Controls(props) {
       <div class="controls-row">
         <div class="left-controls">
           <button class="btn" id="openFileBtn" title="打开文件" onClick={props.onOpenFile}>＋</button>
+          <button class="btn" id="openFolderBtn" title="打开文件夹" onClick={props.onOpenFolder}>📁</button>
           <button class="btn" id="playPauseBtn" title={props.playerState.isPlaying ? '暂停' : '播放'} onClick={props.onTogglePlayPause}>
             {props.playerState.isPlaying ? '⏸' : '▶'}
           </button>

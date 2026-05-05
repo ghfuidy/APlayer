@@ -14,6 +14,7 @@ import {
   throttleSave, saveAllCache,
   open,
   addToPlaylist,
+  scanFolder,
 } from './stores';
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
@@ -107,12 +108,28 @@ export default function App() {
     
     listen('tauri://drag-drop', async (event) => {
       setIsDraggingOver(false);
-      
-      // Tauri v2: 从事件.payload.paths 获取文件路径
       const paths = event.payload?.paths || [];
-      if (paths.length > 0) {
-        addToPlaylist(paths);
-        const startIdx = playlistState.items.length - paths.length;
+      if (paths.length === 0) return;
+
+      const videoFiles = [];
+      for (const p of paths) {
+        try {
+          const { stat } = window.__TAURI__.fs;
+          const info = await stat(p);
+          if (info.isDirectory) {
+            const found = await scanFolder(p);
+            videoFiles.push(...found);
+          } else if (info.isFile) {
+            videoFiles.push(p);
+          }
+        } catch {
+          videoFiles.push(p);
+        }
+      }
+
+      if (videoFiles.length > 0) {
+        addToPlaylist(videoFiles);
+        const startIdx = playlistState.items.length - videoFiles.length;
         handleLoadVideo(playlistState.items[startIdx].path);
       }
     }).then(fn => unlistenDrop = fn);
@@ -490,6 +507,31 @@ export default function App() {
       }
     } catch (err) {
       await invoke('log_message', { level: 'error', message: `打开文件错误: ${err}` });
+    }
+  }
+
+// 功能: 打开文件夹选择对话框，递归扫描视频文件并加载
+  async function handleOpenFolder() {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+      });
+
+      if (selected) {
+        const folderPath = Array.isArray(selected) ? selected[0] : selected;
+        await invoke('log_message', { level: 'info', message: `打开文件夹: ${folderPath}` });
+        const videoFiles = await scanFolder(folderPath);
+        if (videoFiles.length > 0) {
+          addToPlaylist(videoFiles);
+          const startIdx = playlistState.items.length - videoFiles.length;
+          handleLoadVideo(playlistState.items[startIdx].path);
+        } else {
+          await invoke('log_message', { level: 'info', message: `文件夹中未找到视频文件: ${folderPath}` });
+        }
+      }
+    } catch (err) {
+      await invoke('log_message', { level: 'error', message: `打开文件夹错误: ${err}` });
     }
   }
 
@@ -889,6 +931,7 @@ export default function App() {
         onTogglePlayPause={handleTogglePlayPause}
         onStop={handleStopVideo}
         onOpenFile={handleOpenFile}
+        onOpenFolder={handleOpenFolder}
         onToggleFullscreen={handleToggleFullscreen}
         onToggleMute={handleToggleMute}
         onSetVolume={handleSetVolume}

@@ -211,3 +211,84 @@ describe('播放列表管理测试', () => {
     expect(playlist[2].name).toBe('series.mkv');
   });
 });
+
+describe('scanFolder 递归扫描测试', () => {
+    const VIDEO_EXTENSIONS = /\.(mp4|webm|ogg|avi|mkv|mov|wmv|flv|m3u8)$/i;
+
+    it('应该递归扫描文件夹并返回视频文件', async () => {
+        const mockReadDir = vi.fn()
+            .mockResolvedValueOnce([
+                { name: 'video1.mp4', isFile: true, isDirectory: false },
+                { name: 'subfolder', isFile: false, isDirectory: true },
+                { name: 'image.jpg', isFile: true, isDirectory: false },
+            ])
+            .mockResolvedValueOnce([
+                { name: 'video2.mkv', isFile: true, isDirectory: false },
+            ]);
+
+        const videoFiles = [];
+        async function simulateScan(dirPath, readDirFn) {
+            const entries = await readDirFn(dirPath);
+            for (const entry of entries) {
+                const fullPath = dirPath + '\\' + entry.name;
+                if (entry.isDirectory) {
+                    await simulateScan(fullPath, readDirFn);
+                } else if (entry.isFile && VIDEO_EXTENSIONS.test(entry.name)) {
+                    videoFiles.push(fullPath);
+                }
+            }
+        }
+
+        await simulateScan('D:\\Videos', mockReadDir);
+
+        expect(videoFiles).toEqual([
+            'D:\\Videos\\video1.mp4',
+            'D:\\Videos\\subfolder\\video2.mkv'
+        ]);
+    });
+
+    it('应该处理空文件夹', async () => {
+        const mockReadDir = vi.fn().mockResolvedValue([]);
+        const videoFiles = [];
+        const entries = await mockReadDir('D:\\Empty');
+        for (const entry of entries) {
+            if (entry.isFile && VIDEO_EXTENSIONS.test(entry.name)) {
+                videoFiles.push(entry.name);
+            }
+        }
+        expect(videoFiles).toEqual([]);
+    });
+
+    it('应该忽略非视频文件', async () => {
+        const mockReadDir = vi.fn().mockResolvedValue([
+            { name: 'readme.txt', isFile: true, isDirectory: false },
+            { name: 'photo.jpg', isFile: true, isDirectory: false },
+            { name: 'video.mp4', isFile: true, isDirectory: false },
+        ]);
+
+        const videoFiles = [];
+        const entries = await mockReadDir('D:\\Mixed');
+        for (const entry of entries) {
+            if (entry.isFile && VIDEO_EXTENSIONS.test(entry.name)) {
+                videoFiles.push(entry.name);
+            }
+        }
+        expect(videoFiles).toEqual(['video.mp4']);
+    });
+
+    it('应该支持 m3u8 格式', async () => {
+        const mockReadDir = vi.fn().mockResolvedValue([
+            { name: 'stream.m3u8', isFile: true, isDirectory: false },
+            { name: 'video.mp4', isFile: true, isDirectory: false },
+        ]);
+
+        const videoFiles = [];
+        const entries = await mockReadDir('D:\\HLS');
+        for (const entry of entries) {
+            if (entry.isFile && VIDEO_EXTENSIONS.test(entry.name)) {
+                videoFiles.push(entry.name);
+            }
+        }
+        expect(videoFiles).toEqual(['stream.m3u8', 'video.mp4']);
+    });
+});

@@ -18,7 +18,7 @@ export default defineConfig({
     }
   },
   server: {
-    port: 1420,
+    port: 50001,
     strictPort: true,
   },
   test: {

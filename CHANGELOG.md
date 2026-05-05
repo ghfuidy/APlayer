@@ -2,7 +2,21 @@
 
 ## [未发布]
 
+### 新增
+- 支持文件夹拖放：拖放文件夹时自动递归扫描视频文件
+- 新增"打开文件夹"功能：通过文件夹选择对话框批量导入视频
+
 ### 修复
+
+#### 框选聚焦选区与播放器区域不契合
+- 修复 `applyCropTransform` 中 CSS 变换计算使用原始 wrapper 中心而非当前 wrapper 中心的问题
+- 窗口 resize 后 `transform-origin: 50% 50%` 指向当前元素中心，但 translate 偏移基于原始 wrapper 中心计算，导致选区与播放器区域不对齐
+- 修复方案：将选区先转换为视频相对坐标 (0-1)，再映射到当前 wrapper 坐标系下计算 scale 和 translate
+  - 1. 计算原始视频显示位置：`origVbX = (origW - origVbW) / 2`
+  - 2. 选区转视频相对坐标：`relX = (sel.x - origVbX) / origVbW`
+  - 3. 映射到当前 wrapper：`curSelX = vb.x + relX * vb.w`
+  - 4. scale = `min(W / curSelW, H / curSelH)`
+  - 5. translate = `(W/2 - curSelCx) * scale`
 
 #### 框选聚焦 (Crop Focus) 变换公式重构
 - 重构变换模型，从左上角基准改为 wrapper 中心点基准

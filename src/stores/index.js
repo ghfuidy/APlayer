@@ -9,6 +9,7 @@ const CACHE_KEY = 'aplayer_cache';
 const SETTINGS_KEY = 'aplayer_settings';
 const CACHE_FILE = 'aplayer_cache.json';
 const SAVE_THROTTLE_MS = 1000;
+const VIDEO_EXTENSIONS = /\.(mp4|webm|ogg|avi|mkv|mov|wmv|flv|m3u8)$/i;
 
 let lastSaveTime = 0;
 
@@ -271,6 +272,32 @@ function getMousePos(e, wrapperRect) {
         x: e.clientX - wrapperRect.left,
         y: e.clientY - wrapperRect.top
     };
+}
+
+// 功能: 递归扫描文件夹，返回所有视频文件路径
+async function scanFolder(dirPath) {
+    const { readDir } = window.__TAURI__.fs;
+    const videoFiles = [];
+
+    async function scan(currentPath) {
+        try {
+            const entries = await readDir(currentPath, { recursive: false });
+            for (const entry of entries) {
+                const sep = currentPath.includes('\\') ? '\\' : '/';
+                const fullPath = currentPath + sep + entry.name;
+                if (entry.isDirectory) {
+                    await scan(fullPath);
+                } else if (entry.isFile && VIDEO_EXTENSIONS.test(entry.name)) {
+                    videoFiles.push(fullPath);
+                }
+            }
+        } catch (err) {
+            await invoke('log_message', { level: 'error', message: `扫描文件夹错误: ${currentPath} - ${err}` });
+        }
+    }
+
+    await scan(dirPath);
+    return videoFiles;
 }
 
 // 功能: 将文件添加到播放列表（去重后追加）
@@ -637,24 +664,20 @@ function adjustWindowForCrop(sel, cropStateObj) {
  * 应用CSS变换实现视频裁剪聚焦效果
  *
  * 通过 CSS transform (scale + translate) 将用户框选的选区放大并居中到播放窗口。
- * 变换以 wrapper 中心为基准，确保窗口 resize 后选区内容始终正确居中。
+ * 变换以当前 wrapper 中心为基准，确保窗口 resize 后选区内容始终正确居中。
  *
  * 算法说明：
- * 1. 选区中心 (sCx, sCy)：选区矩形的中心点坐标
- * 2. wrapper 中心 (cX, cY)：归一化时的 wrapper 中心点
- * 3. Sscale（选区缩放比）= min(origW/sel.w, origH/sel.h)
- *    - 选区填满 wrapper 所需的缩放倍数
- *    - 使用原始 wrapper 尺寸，因为选区是在原始窗口下绘制的
- * 4. Vscale（视频缩放比）= min(vb.w/origVbW, vb.h/origVbH)
- *    - 视频实际显示尺寸的变化比例
- *    - 反映窗口 resize 后 object-fit: contain 产生的缩放变化
- * 5. scale（最终变换比）= Sscale / Vscale
- *    - 综合选区缩放和视频缩放，得到最终需要的 CSS scale
- * 6. translate（平移偏移）= (center - selCenter) * scale / 2
- *    - 将选区中心对齐到 wrapper 中心
- *    - 除以 2 的原因：transform-origin 设为 50% 50%，
- *      CSS transform 的 translate 是相对于元素自身的偏移，
- *      由于变换原点在中心而非左上角，偏移量需要减半
+ * 1. 将选区从原始 wrapper 坐标转换为视频相对坐标 (0-1)
+ *    - 原始视频显示区域: origVbX = (origW - origVbW) / 2, origVbY = (origH - origVbH) / 2
+ *    - 相对坐标: relX = (sel.x - origVbX) / origVbW, relY = (sel.y - origVbY) / origVbH
+ * 2. 获取当前 wrapper 尺寸和视频显示区域（窗口可能已 resize）
+ * 3. 将选区从视频相对坐标映射到当前 wrapper 坐标
+ *    - 当前选区: curSelX = vb.x + relX * vb.w, curSelY = vb.y + relY * vb.h
+ * 4. scale = min(W / curSelW, H / curSelH)
+ *    - 使选区填满当前 wrapper 所需的缩放倍数
+ * 5. translate = (W/2 - curSelCx) * scale, (H/2 - curSelCy) * scale
+ *    - 将选区中心对齐到当前 wrapper 中心
+ *    - transform-origin 为 50% 50%（当前元素中心）
  *
  * @param {Object} sel - 原始像素坐标选区 { x, y, w, h }
  * @param {number} origW - 归一化时的 wrapper 宽度
@@ -667,33 +690,39 @@ function adjustWindowForCrop(sel, cropStateObj) {
 function applyCropTransform(sel, origW, origH, origVbW, origVbH, videoEl, videoWrapperEl) {
     if (!sel || sel.w < 20 || sel.h < 20) return;
 
-    // 获取当前容器尺寸（可能因窗口 resize 而变化）
+    // 1. 计算原始视频显示位置（object-fit: contain 居中偏移）
+    const origVbX = (origW - origVbW) / 2;
+    const origVbY = (origH - origVbH) / 2;
+
+    // 2. 将选区从原始wrapper坐标转换为视频相对坐标 (0-1)
+    const relX = (sel.x - origVbX) / origVbW;
+    const relY = (sel.y - origVbY) / origVbH;
+    const relW = sel.w / origVbW;
+    const relH = sel.h / origVbH;
+
+    // 3. 获取当前wrapper尺寸和视频显示区域（窗口可能已resize）
     const wrapperRect = videoWrapperEl.getBoundingClientRect();
     const W = wrapperRect.width;
     const H = wrapperRect.height;
-    // 获取当前视频实际显示区域（object-fit: contain 效果）
     const vb = getVideoBounds(videoEl, videoWrapperEl);
 
-    // 选区中心点坐标
-    const sCx = sel.x + sel.w / 2;
-    const sCy = sel.y + sel.h / 2;
-    // wrapper 中心点坐标（归一化时的原始中心）
-    const cX = origW / 2;
-    const cY = origH / 2;
+    // 4. 将选区从视频相对坐标映射到当前wrapper坐标
+    const curSelX = vb.x + relX * vb.w;
+    const curSelY = vb.y + relY * vb.h;
+    const curSelW = relW * vb.w;
+    const curSelH = relH * vb.h;
 
-    // Sscale: 选区填满原始 wrapper 所需的缩放倍数
-    const Sscale = Math.min(origW / sel.w, origH / sel.h);
-    // Vscale: 视频实际显示尺寸的变化比例
-    const Vscale = Math.min(vb.w / origVbW, vb.h / origVbH);
-    // 最终变换缩放倍数：综合选区缩放和视频缩放
-    const scale = Sscale / Vscale;
+    // 5. 计算缩放：使选区填满当前wrapper
+    const scale = Math.min(W / curSelW, H / curSelH);
 
-    // 平移偏移：将选区中心对齐到 wrapper 中心
-    // 除以 2 是因为 transform-origin 在中心，translate 偏移量减半
-    const translateX = (cX - sCx) * scale;
-    const translateY = (cY - sCy) * scale;
+    // 6. 计算平移：将选区中心对齐到当前wrapper中心
+    //    transform-origin 为 50% 50%（当前元素中心），translate 使选区中心移至该点
+    const curSelCx = curSelX + curSelW / 2;
+    const curSelCy = curSelY + curSelH / 2;
+    const translateX = (W / 2 - curSelCx) * scale;
+    const translateY = (H / 2 - curSelCy) * scale;
 
-    console.log(`[原始窗口]${origW}, ${origH}, [变换后窗口大小]${W}, ${H}, [选区大小] x: ${sel.x}, y: ${sel.y}, w: ${sel.w}, h: ${sel.h}, [裁剪变换] Sscale=${Sscale}, Vscale=${Vscale}, final scale=${scale}, translateX=${translateX}, translateY=${translateY}`);
+    console.log(`[原始窗口]${origW}x${origH}, [当前窗口]${W}x${H}, [选区] x:${sel.x}, y:${sel.y}, w:${sel.w}, h:${sel.h}, [当前选区] x:${curSelX.toFixed(1)}, y:${curSelY.toFixed(1)}, w:${curSelW.toFixed(1)}, h:${curSelH.toFixed(1)}, scale=${scale.toFixed(4)}, tx=${translateX.toFixed(2)}, ty=${translateY.toFixed(2)}`);
 
     // 变换原点设为元素中心，确保缩放以中心为基准
     videoEl.style.transformOrigin = '50% 50%';
@@ -788,6 +817,7 @@ export {
     getMousePos,
     
     addToPlaylist,
+    scanFolder,
     removeFromPlaylist,
     clearPlaylist,
     saveCurrentState,
