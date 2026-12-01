@@ -1,5 +1,14 @@
 import { createStore, produce } from 'solid-js/store';
 import Hls from 'hls.js';
+import {
+    ALL_VIDEO_EXTENSIONS,
+    ALL_VIDEO_EXTENSION_LIST,
+    isNativelyPlayable,
+    isHlsPath,
+    startTranscodedPlayback,
+    stopTranscodedPlayback,
+} from '../player/transcode';
+import { buildDisplayTransform, buildDisplayFilter } from '../player/display';
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
@@ -9,9 +18,15 @@ const CACHE_KEY = 'aplayer_cache';
 const SETTINGS_KEY = 'aplayer_settings';
 const CACHE_FILE = 'aplayer_cache.json';
 const SAVE_THROTTLE_MS = 1000;
-const VIDEO_EXTENSIONS = /\.(mp4|webm|ogg|avi|mkv|mov|wmv|flv|m3u8)$/i;
+// 视频文件扩展名过滤（含 Web 容器与需 ffmpeg 转码的全部格式）
+const VIDEO_EXTENSIONS = ALL_VIDEO_EXTENSIONS;
+// 合法的声道模式枚举（对应后端 ChannelMode 查询串）
+const CHANNEL_MODES = ['orig', 'stereo', 'mono', 'left', 'right'];
 
 let lastSaveTime = 0;
+
+// 最近一次画面变换所用的容器引用（clearCrop 等无容器入口复用）
+let videoWrapperRef = null;
 
 // 状态说明: 播放器状态 - 播放/暂停、播放进度、音量、静音、播放速度、视频标题、加载状态
 const [playerState, setPlayerState] = createStore({
@@ -23,7 +38,8 @@ const [playerState, setPlayerState] = createStore({
     playbackRate: 1,      // 状态说明: 播放速度倍数
     videoTitle: '未加载视频', // 状态说明: 当前视频标题
     isLoading: false,      // 状态说明: 是否正在加载视频
-    hasVideo: false       // 状态说明: 是否有视频已加载
+    hasVideo: false,       // 状态说明: 是否有视频已加载
+    fps: 0                // 状态说明: 当前视频帧率（逐帧步进用，0=未知）
 });
 
 // 状态说明: 播放列表状态 - 视频列表、当前索引、侧边栏是否展开
@@ -33,20 +49,64 @@ const [playlistState, setPlaylistState] = createStore({
     isOpen: false         // 状态说明: 播放列表侧边栏是否展开
 });
 
-// 状态说明: 设置状态 - 快进快退步长、是否缓存到文件、是否自动隐藏控制栏
+// 状态说明: 设置状态 - 快进快退步长、缓存开关、直通/硬解、截图与字幕默认项
 const [settingsState, setSettingsState] = createStore({
     seekForwardStep: 5,   // 状态说明: 右方向键快进秒数
     seekBackwardStep: 5, // 状态说明: 左方向键后退秒数
     cacheToFile: false,   // 状态说明: 是否将播放记录保存到文件
-    autoHide: false       // 状态说明: 是否启用鼠标移出自动隐藏控制栏（眼按钮开关）
+    autoHide: false,      // 状态说明: 是否启用鼠标移出自动隐藏控制栏（眼按钮开关）
+    hwAccel: true,        // 状态说明: ffmpeg 硬件解码加速开关
+    videoCopy: true,      // 状态说明: h264 视频流直通（不重编码）开关
+    rememberProgress: true, // 状态说明: 记住并恢复播放进度
+    channelMode: 'stereo', // 状态说明: 声道模式 orig/stereo/mono/left/right
+    hoverPreview: true,   // 状态说明: 进度条悬停缩略图预览
+    screenshotFormat: 'png', // 状态说明: 截图格式 png/jpeg
+    shotWithSubtitle: true,  // 状态说明: 截图包含当前字幕
+    shotClipboard: false,    // 状态说明: 截图后复制到剪贴板
+    subtitleFontSize: 22     // 状态说明: 字幕字号（px）
 });
 
-// 状态说明: 裁剪状态 - 裁剪模式、是否已应用、当前选区、归一化选区
+// 状态说明: 裁剪状态 - 裁剪模式、是否已应用、当前选区、归一化选区、变换参数
 const [cropState, setCropState] = createStore({
     mode: false,           // 状态说明: 是否处于裁剪框选模式
     applied: false,       // 状态说明: 裁剪是否已应用（窗口已调整）
     selection: null,      // 状态说明: 当前裁剪选区（像素坐标）
-    selectionNorm: null   // 状态说明: 归一化选区（0-1比例，用于窗口调整后恢复）
+    selectionNorm: null,  // 状态说明: 归一化选区（0-1比例，用于窗口调整后恢复）
+    transform: null       // 状态说明: 裁剪 CSS 变换参数 { tx, ty, scale }
+});
+
+// 状态说明: 画面显示状态 - 旋转/镜像/宽高比/亮度对比度饱和度
+const [displayState, setDisplayState] = createStore({
+    rotation: 0,          // 状态说明: 旋转角度（0/90/180/270）
+    mirrorH: false,       // 状态说明: 水平镜像
+    mirrorV: false,       // 状态说明: 垂直镜像
+    aspect: 'contain',    // 状态说明: 宽高比 contain=原始比例 | fill=铺满窗口
+    brightness: 100,      // 状态说明: 亮度百分比（100=原样）
+    contrast: 100,        // 状态说明: 对比度百分比
+    saturation: 100       // 状态说明: 饱和度百分比
+});
+
+// 状态说明: 字幕状态 - 内嵌轨/外挂文件/解析结果/同步偏移/显示开关
+const [subtitleState, setSubtitleState] = createStore({
+    tracks: [],           // 状态说明: 内嵌字幕轨 [{ index, codec, lang, text }]
+    selected: null,       // 状态说明: 选定内嵌轨全局流索引（null=关闭内嵌）
+    external: null,       // 状态说明: 外挂字幕 { path, name }
+    cues: [],             // 状态说明: 解析后的 cue 列表 [{ start, end, text }]
+    offset: 0,            // 状态说明: 同步偏移秒数（>0 字幕提前）
+    visible: true         // 状态说明: 字幕显示开关
+});
+
+// 状态说明: 音轨状态 - 音轨列表与选定项（全局流索引）
+const [audioState, setAudioState] = createStore({
+    tracks: [],           // 状态说明: 音轨 [{ index, codec, channels, lang }]
+    selected: null        // 状态说明: 选定音轨（null=默认第一条）
+});
+
+// 状态说明: AB 循环 - A/B 点与启用状态
+const [abState, setAbState] = createStore({
+    a: null,              // 状态说明: A 点秒数
+    b: null,              // 状态说明: B 点秒数
+    active: false         // 状态说明: 是否启用 AB 循环
 });
 
 // 状态说明: UI状态 - 速度菜单展开状态、全屏状态
@@ -117,18 +177,40 @@ async function saveCacheToFile(data) {
     }
 }
 
-// 功能: 从localStorage加载用户设置（快进快退步长、文件缓存开关）
+// 功能: 数值钳制（无效/缺失时取默认值）
+function clampNum(value, min, max, fallback) {
+    const n = Number(value);
+    if (!isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+}
+
+// 功能: 从localStorage加载用户设置（快进快退步长、直通/硬解、截图与字幕默认项等）
+// 返回 true 表示成功应用了持久化设置
 function loadSettings() {
     try {
         const data = localStorage.getItem(SETTINGS_KEY);
-        if (data) {
-            const parsed = JSON.parse(data);
-            setSettingsState('seekForwardStep', Math.max(5, Math.min(300, parsed.seekForwardStep || 5)));
-            setSettingsState('seekBackwardStep', Math.max(5, Math.min(300, parsed.seekBackwardStep || 5)));
-            setSettingsState('cacheToFile', !!parsed.cacheToFile);
-        }
+        if (!data) return false;
+        const parsed = JSON.parse(data);
+        setSettingsState('seekForwardStep', clampNum(parsed.seekForwardStep, 5, 300, 5));
+        setSettingsState('seekBackwardStep', clampNum(parsed.seekBackwardStep, 5, 300, 5));
+        setSettingsState('cacheToFile', !!parsed.cacheToFile);
+        setSettingsState('autoHide', !!parsed.autoHide);
+        setSettingsState('hwAccel', parsed.hwAccel !== false);
+        setSettingsState('videoCopy', parsed.videoCopy !== false);
+        setSettingsState('rememberProgress', parsed.rememberProgress !== false);
+        setSettingsState(
+            'channelMode',
+            CHANNEL_MODES.includes(parsed.channelMode) ? parsed.channelMode : 'stereo'
+        );
+        setSettingsState('hoverPreview', parsed.hoverPreview !== false);
+        setSettingsState('screenshotFormat', parsed.screenshotFormat === 'jpeg' ? 'jpeg' : 'png');
+        setSettingsState('shotWithSubtitle', parsed.shotWithSubtitle !== false);
+        setSettingsState('shotClipboard', !!parsed.shotClipboard);
+        setSettingsState('subtitleFontSize', clampNum(parsed.subtitleFontSize, 14, 48, 22));
+        return true;
     } catch (err) {
         console.warn('加载设置失败:', err);
+        return false;
     }
 }
 
@@ -343,6 +425,7 @@ function clearPlaylist(videoEl) {
     setPlaylistState('items', []);
     setPlaylistState('currentIndex', -1);
     clearVideoStates();
+    stopTranscodedPlayback();
     if (videoEl) {
         videoEl.src = '';
     }
@@ -425,7 +508,7 @@ async function openFile() {
             multiple: true,
             filters: [{
                 name: 'Video',
-                extensions: ['mp4', 'webm', 'ogg', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'm3u8']
+                extensions: ALL_VIDEO_EXTENSION_LIST
             }]
         });
         
@@ -461,8 +544,9 @@ async function loadVideo(filePath, videoEl, videoWrapperEl, restoreState = false
         const videoInfo = await invoke('get_video_path', { path: filePath });
         const assetUrl = convertFileSrc(filePath);
         await invoke('log_message', { level: 'info', message: `Asset URL: ${assetUrl}` });
+        stopTranscodedPlayback();
 
-        if (filePath.endsWith('.m3u8')) {
+        if (isHlsPath(filePath)) {
             if (Hls.isSupported()) {
                 const sep = filePath.includes('\\') ? '\\' : '/';
                 const dirPath = filePath.substring(0, filePath.lastIndexOf(sep));
@@ -497,8 +581,24 @@ async function loadVideo(filePath, videoEl, videoWrapperEl, restoreState = false
                 console.error('浏览器不支持 m3u8 格式');
                 return;
             }
-        } else {
+        } else if (isNativelyPlayable(filePath)) {
+            // Web 容器（mp4/webm/ogg/mov 等）原生播放
             videoEl.src = assetUrl;
+        } else {
+            // avi/mkv/wmv/flv/ts 等 WebView2 无法解封装的格式：
+            // 通过后端 ffmpeg 转码为 fMP4 流，用 MSE 播放
+            const status = await invoke('media_server_status');
+            if (!status.available) {
+                throw new Error(status.error || 'ffmpeg 转码服务不可用');
+            }
+            const state = videoStates[filePath];
+            await startTranscodedPlayback(videoEl, filePath, {
+                // Rust 端 serde 字段为 snake_case（base_url），兼容 camelCase 以防序列化策略变化
+                baseUrl: status.base_url || status.baseUrl,
+                startAt: state?.currentTime || 0,
+                onError: (msg) => invoke('log_message', { level: 'error', message: `转码播放错误: ${msg}` }),
+                onLog: (level, msg) => invoke('log_message', { level, message: `[转码] ${msg}` }),
+            });
         }
         
         setPlayerState('videoTitle', videoInfo.name);
@@ -724,9 +824,73 @@ function applyCropTransform(sel, origW, origH, origVbW, origVbH, videoEl, videoW
 
     console.log(`[原始窗口]${origW}x${origH}, [当前窗口]${W}x${H}, [选区] x:${sel.x}, y:${sel.y}, w:${sel.w}, h:${sel.h}, [当前选区] x:${curSelX.toFixed(1)}, y:${curSelY.toFixed(1)}, w:${curSelW.toFixed(1)}, h:${curSelH.toFixed(1)}, scale=${scale.toFixed(4)}, tx=${translateX.toFixed(2)}, ty=${translateY.toFixed(2)}`);
 
-    // 变换原点设为元素中心，确保缩放以中心为基准
+    // 保存裁剪变换参数，与旋转/镜像组合后统一写入（见 applyVideoTransform）
+    setCropState('transform', { tx: translateX, ty: translateY, scale });
+    applyVideoTransform(videoEl, videoWrapperEl);
+}
+
+/**
+ * 组合裁剪 + 旋转 + 镜像 + 旋转适配缩放，写入视频元素 transform
+ *
+ * 所有会改变画面几何形态的入口（裁剪、旋转、镜像、窗口 resize）都经此函数，
+ * 保证多种变换叠加时顺序一致：镜像(外) → 旋转 → 裁剪(内)。
+ *
+ * @param {HTMLVideoElement} videoEl - 视频元素
+ * @param {HTMLElement} videoWrapperEl - 视频容器元素
+ */
+function applyVideoTransform(videoEl, videoWrapperEl) {
+    if (!videoEl || !videoWrapperEl) return;
+    videoWrapperRef = videoWrapperEl;
+    const rect = videoWrapperEl.getBoundingClientRect();
+    const transform = buildDisplayTransform({
+        crop: cropState.transform || null,
+        rotation: displayState.rotation,
+        mirrorH: displayState.mirrorH,
+        mirrorV: displayState.mirrorV,
+        boxW: videoEl.offsetWidth,
+        boxH: videoEl.offsetHeight,
+        wrapperW: rect.width,
+        wrapperH: rect.height,
+    });
+    // 变换原点设为元素中心，确保缩放/旋转以中心为基准
     videoEl.style.transformOrigin = '50% 50%';
-    videoEl.style.transform = `translate(${translateX}px, ${translateY}px) scale(${scale})`;
+    videoEl.style.transform = transform;
+}
+
+/**
+ * 应用画面调节滤镜（亮度/对比度/饱和度）
+ * @param {HTMLVideoElement} videoEl - 视频元素
+ */
+function applyDisplayFilter(videoEl) {
+    if (!videoEl) return;
+    videoEl.style.filter = buildDisplayFilter(displayState);
+}
+
+/**
+ * 应用宽高比模式（contain=原始比例 / fill=铺满窗口）
+ * @param {HTMLVideoElement} videoEl - 视频元素
+ */
+function applyVideoAspect(videoEl) {
+    if (!videoEl) return;
+    videoEl.classList.toggle('fill', displayState.aspect === 'fill');
+}
+
+/**
+ * 批量更新画面显示状态并刷新视频元素（旋转/镜像/宽高比/画面调节统一入口）
+ *
+ * @param {Object} updates - 要写入 displayState 的键值对
+ * @param {HTMLVideoElement} [videoEl] - 视频元素（缺省时不刷新 DOM）
+ * @param {HTMLElement} [videoWrapperEl] - 容器元素（缺省时用最近一次引用）
+ */
+function updateDisplay(updates, videoEl, videoWrapperEl) {
+    for (const [key, value] of Object.entries(updates)) {
+        setDisplayState(key, value);
+    }
+    if (videoEl) {
+        applyVideoTransform(videoEl, videoWrapperEl || videoWrapperRef);
+        applyDisplayFilter(videoEl);
+        applyVideoAspect(videoEl);
+    }
 }
 
 /**
@@ -756,17 +920,23 @@ function applyCrop(sel, videoEl, videoWrapperEl) {
     adjustWindowForCrop(sel);
 }
 
-// 功能: 清除裁剪状态和视频上的变换效果
+// 功能: 清除裁剪状态和视频上的裁剪变换（保留旋转/镜像等画面状态）
 function clearCrop(videoEl) {
     setCropState('applied', false);
     setCropState('selection', null);
     setCropState('selectionNorm', null);
     setCropState('mode', false);
-    
+    setCropState('transform', null);
+
     if (videoEl) {
-        videoEl.style.transformOrigin = '';
-        videoEl.style.transform = '';
         videoEl.style.transition = '';
+        if (videoWrapperRef) {
+            // 重新组合剩余变换（无裁剪时得到仅旋转/镜像或空串）
+            applyVideoTransform(videoEl, videoWrapperRef);
+        } else {
+            videoEl.style.transformOrigin = '';
+            videoEl.style.transform = '';
+        }
     }
 }
 
@@ -795,12 +965,21 @@ export {
     setCropState,
     uiState,
     setUiState,
-    
+    displayState,
+    setDisplayState,
+    subtitleState,
+    setSubtitleState,
+    audioState,
+    setAudioState,
+    abState,
+    setAbState,
+
     CACHE_KEY,
     SETTINGS_KEY,
     CACHE_FILE,
     SAVE_THROTTLE_MS,
-    
+    CHANNEL_MODES,
+
     loadCache,
     saveCache,
     loadCacheFromFile,
@@ -810,12 +989,13 @@ export {
     throttleSave,
     open,
     formatTime,
+    clampNum,
     computeShrunkSize,
     getVideoBounds,
     normalizeSelection,
     constrainSelection,
     getMousePos,
-    
+
     addToPlaylist,
     scanFolder,
     removeFromPlaylist,
@@ -839,7 +1019,11 @@ export {
     applyCrop,
     clearCrop,
     toggleCropMode,
-    
+    applyVideoTransform,
+    applyDisplayFilter,
+    applyVideoAspect,
+    updateDisplay,
+
     getVideoStates,
     clearVideoStates
 };

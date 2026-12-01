@@ -2,6 +2,55 @@
 
 ## [未发布]
 
+### 修复
+
+#### 转码播放加载失败（avi/mkv 报"加载出错"）
+- **问题根因**：`media_server_status` 命令返回的 serde 字段为 snake_case（`base_url`），
+  前端却按 camelCase（`status.baseUrl`）读取，得到 `undefined`，
+  使 `/probe` 请求打到 `undefined/probe?...` 导致加载必然失败
+- 修复 `App.jsx` / `stores/index.js` 中字段读取：`status.base_url || status.baseUrl`（兼容两种命名）
+- `TranscodePlayer.attach()` 增加 baseUrl 合法性前置校验，缺失时给出明确错误信息
+- 转码播放错误（onError）现在会显示在视频标题栏（`播放出错: ...`），不再仅写日志
+- 端到端验证：日文文件名 AVI（人妻中出しパンティーストッキング.avi）与
+  1080p MKV（IPZ-456.mkv）实测 /probe、/stream（含 seek 到 600s）均输出合法 fMP4
+
+### 新增
+
+#### 全格式播放支持（avi/mkv/wmv/flv/ts 等）
+- **问题根因**：Tauri 在 Windows 上使用 WebView2（Chromium）渲染，其内置 ffmpeg 为
+  精简构建，仅包含 Web 容器解封装器（MP4/MOV/WebM/Ogg/HLS），不包含 Matroska/AVI/
+  ASF/FLV 等容器的解封装器，因此 `.mkv`/`.avi`/`.wmv`/`.flv` 等文件即使编码
+  （H.264/AAC）可解码也会报 `MEDIA_ERR_SRC_NOT_SUPPORTED` 无法播放
+- **解决方案**：引入 ffmpeg 转码流式播放管线
+  - Rust 后端新增 `media` 模块（`src-tauri/src/media.rs`）：
+    - 自动定位 ffmpeg（sidecar `binaries/ffmpeg-<triple>.exe` / `APLAYER_FFMPEG` 环境变量 / 系统 PATH）
+    - `ffmpeg -i` 媒体探测（时长、音视频编码、分辨率、像素格式）
+    - 本地 HTTP 媒体服务（127.0.0.1，随机端口）：
+      - `GET /probe?path=...` 返回媒体信息 JSON
+      - `GET /stream?path=...&start=SEC` 输出分片 fMP4 流
+        （libx264 + AAC，`frag_keyframe+empty_moov+default_base_moof`，每 2 秒关键帧）
+  - 前端新增 `src/player/transcode.js`（MSE 转码播放器）：
+    - 解析 fMP4 box 结构（moov/avcC、mdhd、moof/tfdt）得到精确 codec 字符串
+      与时间戳基准，自适应 ffmpeg 输出时间戳的两种行为
+    - Media Source Extensions 增量追加播放，保留原有全部播放控制/裁剪聚焦能力
+    - seek 到未缓冲区域时自动从目标时间重新拉流转码流
+    - 自动修剪已播放缓冲区（保留 60 秒），防止长时间播放内存增长
+  - 播放路由：
+    - m3u8 → HLS.js（原有逻辑不变）
+    - mp4/m4v/webm/ogg/ogv/mov → 原生 `<video>` 加载，失败时自动回退 ffmpeg 转码
+    - avi/mkv/wmv/flv/ts/mpeg/vob/3gp/rmvb/asf 等 → 直接走 ffmpeg 转码流
+- 文件对话框/文件夹扫描/播放列表扩展名大幅扩充（新增 ts/mts/m2ts/mpeg/mpg/vob/
+  3gp/3g2/rm/rmvb/asf/f4v/divx/dv/mxf/wtv/m4v/ogv 等 40+ 种格式）
+- `ffmpeg` sidecar 纳入打包配置（`tauri.conf.json` → `bundle.externalBin`）
+- 新增 Tauri 命令：`media_server_status`（转码服务状态）、`probe_media`（媒体探测）
+
+### 测试
+- 新增 Rust 测试：ffmpeg 探测输出解析、URL 解析、转码参数构造、
+  以及端到端冒烟测试（生成 AVI/MKV 测试文件 → 探测 → 流式转码输出验证 fMP4 结构）
+- 新增前端测试 `src/__tests__/transcode.test.js`（19 个用例）：格式路由、
+  fMP4 box 解析（avcC/mdhd/tfdt）、timestampOffset 计算、MIME 构造
+- 测试总数：Rust 8 个 + 前端 50 个
+
 ### 新增
 - 支持文件夹拖放：拖放文件夹时自动递归扫描视频文件
 - 新增"打开文件夹"功能：通过文件夹选择对话框批量导入视频

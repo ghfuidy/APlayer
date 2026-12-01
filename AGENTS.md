@@ -32,7 +32,7 @@ npm run test:run         # Run vitest once
 ```
 
 Tests use `vitest` + `jsdom` (frontend) and `#[cfg(test)]` modules (Rust).
-Frontend tests are in `src/__tests__/` (cache, folder tests).
+Frontend tests are in `src/__tests__/` (cache, folder, transcode tests).
 
 ## Architecture
 
@@ -40,8 +40,10 @@ Frontend tests are in `src/__tests__/` (cache, folder tests).
 
 ```
 src-tauri/
-  src/lib.rs             # Tauri commands: log_message, get_video_path
+  src/lib.rs             # Tauri commands: log_message, get_video_path, media_server_status, probe_media
+  src/media.rs           # ffmpeg 定位 + 媒体探测 + 本地转码流 HTTP 服务
   src/main.rs            # Entry point → aplayer_lib::run()
+  binaries/              # ffmpeg sidecar (ffmpeg-x86_64-pc-windows-msvc.exe)
   capabilities/          # Permission definitions
   tauri.conf.json        # Tauri config
 src/
@@ -49,6 +51,8 @@ src/
   index.jsx              # Solid.js entry point (render <App />)
   App.jsx                # Root component (~900 lines), all event handlers
   stores/index.js        # Global state (Solid.js createStore), all business logic
+  player/
+    transcode.js         # MSE 转码播放器（fMP4 box 解析 + SourceBuffer 管理）
   components/
     Controls.jsx         # Playback control bar
     Playlist.jsx         # Playlist sidebar
@@ -84,15 +88,16 @@ src/
 ## Key Patterns
 
 1. **File loading**: `convertFileSrc(path)` from `window.__TAURI__.core` → set as `video.src`
-2. **HLS (m3u8)**: `hls.js` with content rewriting (relative `.ts` → absolute `convertFileSrc` URLs)
-3. **Logging**: `env_logger` (backend), `invoke('log_message', ...)` (frontend)
-4. **File selection**: `invoke('plugin:dialog|open', { multiple, filters })`
-5. **State persistence**: `localStorage` (key: `aplayer_cache`) + optional file cache (`aplayer_cache.json` in appData)
-6. **Settings**: `localStorage` under `aplayer_settings` key
-7. **Fullscreen**: `getCurrentWindow().setFullscreen(bool)`
-8. **Window resize**: `win.setSize(new PhysicalSize(w, h))` with `isResizingWindow` guard to prevent resize loops
-9. **Crop transform**: `CSS transform: scale() + translate()` with `transform-origin: 50% 50%`
-10. **Drag-drop**: Tauri event listeners (`tauri://drag-drop`), recursive folder scanning via `plugin:fs|read_dir`
+2. **非 Web 格式播放**: `startTranscodedPlayback()` (src/player/transcode.js) → MSE 播放 ffmpeg 转码流；mp4/webm/ogg 等原生可播格式加载失败时自动回退转码
+3. **HLS (m3u8)**: `hls.js` with content rewriting (relative `.ts` → absolute `convertFileSrc` URLs)
+4. **Logging**: `env_logger` (backend), `invoke('log_message', ...)` (frontend)
+5. **File selection**: `invoke('plugin:dialog|open', { multiple, filters })`
+6. **State persistence**: `localStorage` (key: `aplayer_cache`) + optional file cache (`aplayer_cache.json` in appData)
+7. **Settings**: `localStorage` under `aplayer_settings` key
+8. **Fullscreen**: `getCurrentWindow().setFullscreen(bool)`
+9. **Window resize**: `win.setSize(new PhysicalSize(w, h))` with `isResizingWindow` guard to prevent resize loops
+10. **Crop transform**: `CSS transform: scale() + translate()` with `transform-origin: 50% 50%`
+11. **Drag-drop**: Tauri event listeners (`tauri://drag-drop`), recursive folder scanning via `plugin:fs|read_dir`
 
 ## Tauri v2 Gotchas
 
@@ -108,7 +113,24 @@ After making changes, summarize the modification and append it to `CHANGELOG.md`
 
 ## Supported Formats
 
-mp4, webm, ogg, avi, mkv, mov, wmv, flv, m3u8
+**原生播放**（WebView2 直接解码）: mp4, m4v, webm, ogg, ogv, mov
+
+**ffmpeg 转码播放**（MSE 流式，见 `src/player/transcode.js` + `src-tauri/src/media.rs`）:
+avi, mkv, wmv, flv, ts, mts, m2ts, mpeg, mpg, vob, 3gp, 3g2, rm, rmvb, asf,
+f4v, divx, dv, mxf, wtv, m2v, m1v, mp2, m4b, qt, amv, ivf, bik, nsv, ogm 等
+
+**HLS**: m3u8（hls.js）
+
+> 背景：WebView2 (Chromium) 内置 ffmpeg 仅含 Web 容器解封装器，无法解封装
+> Matroska/AVI/ASF/FLV 等容器。非 Web 格式经后端 ffmpeg 转码为分片 fMP4 流
+> （libx264+AAC），前端通过 Media Source Extensions 播放。ffmpeg 位于
+> `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`（sidecar，随应用打包），
+> 也可通过 `APLAYER_FFMPEG` 环境变量或系统 PATH 提供。
+
+### 媒体服务 API（本地 127.0.0.1，启动时随机端口）
+- `GET /probe?path=<file>` → `{ duration, has_video, has_audio, video_codec, audio_codec, pix_fmt, width, height }`
+- `GET /stream?path=<file>&start=<sec>` → 分片 fMP4 字节流（可从任意时间点起播）
+- `GET /health` → `{"ok":true}`
 
 ## Keyboard Shortcuts
 

@@ -824,3 +824,310 @@ input[type="range"] {
     background: @primary-color;
   }
 }
+
+// ===== P0/P1 新增：字幕叠加层 / 提示 / 缩略图预览 / AB 指示 / 弹出菜单 =====
+
+// 字幕叠加层（位于视频之上、控制栏之下，不拦截鼠标）
+.video-wrapper {
+  .subtitle-overlay {
+    position: absolute;
+    left: 50%;
+    bottom: 96px;
+    transform: translateX(-50%);
+    max-width: 86%;
+    padding: 4px 10px;
+    text-align: center;
+    color: #fff;
+    line-height: 1.35;
+    font-weight: 600;
+    white-space: pre-wrap;
+    word-break: break-word;
+    text-shadow: 0 0 3px #000, 0 0 6px rgba(0, 0, 0, 0.8), 1px 1px 2px #000;
+    pointer-events: none;
+    z-index: 6;
+    display: none;
+
+    &.show {
+      display: block;
+    }
+  }
+}
+
+// 轻量操作提示（截图/字幕/AB 反馈）
+.video-wrapper .toast,
+.toast {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-8px);
+  background: rgba(0, 0, 0, 0.82);
+  color: @text-light;
+  border: 1px solid @border-color;
+  border-radius: @radius-md;
+  padding: 8px 16px;
+  font-size: 13px;
+  max-width: 80%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 60;
+  .transition(opacity, 0.2s);
+  .transition(transform, 0.2s);
+
+  &.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+// 进度条容器：缩略图预览与 A-B 指示
+.controls {
+  .progress-container {
+    position: relative;
+
+    // 悬停缩略图预览
+    .thumb-preview {
+      position: absolute;
+      bottom: 26px;
+      transform: translateX(-50%);
+      background: @bg-control;
+      border: 1px solid @border-color;
+      border-radius: @radius-sm;
+      padding: 3px;
+      pointer-events: none;
+      z-index: 30;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+
+      img {
+        display: block;
+        width: 160px;
+        height: 90px;
+        object-fit: cover;
+        border-radius: 4px;
+        background: #000;
+      }
+
+      .thumb-time {
+        display: block;
+        text-align: center;
+        font-size: 11px;
+        color: @text-muted;
+        padding-top: 2px;
+        font-variant-numeric: tabular-nums;
+      }
+    }
+
+    // A-B 循环指示
+    .ab-chip {
+      .flex-align-center();
+      gap: 6px;
+      font-size: 12px;
+      color: @text-muted;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid @border-color;
+      border-radius: 999px;
+      padding: 2px 4px 2px 10px;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+
+      &.active {
+        color: @primary-color;
+        border-color: @primary-color;
+        background: rgba(99, 102, 241, 0.15);
+      }
+
+      .ab-chip-close {
+        border: none;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        font-size: 12px;
+        padding: 2px 6px;
+        border-radius: 50%;
+
+        &:hover {
+          background: rgba(255, 255, 255, 0.15);
+        }
+      }
+    }
+  }
+
+  // 按钮激活态（字幕/音轨/画面/AB/裁剪等）
+  .btn {
+    &.active {
+      color: @primary-color;
+      opacity: 1;
+      background-color: rgba(99, 102, 241, 0.16);
+    }
+
+    &.pending {
+      color: #fbbf24;
+      opacity: 1;
+    }
+  }
+
+  // 弹出菜单锚点（菜单相对按钮定位）
+  .menu-anchor {
+    position: relative;
+  }
+
+  // 通用弹出菜单（字幕/音轨/画面/倍速）
+  .pop-menu {
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    transform: translateX(-50%);
+    background: @bg-control;
+    border: 1px solid @border-color;
+    border-radius: @radius-md;
+    padding: 8px 0;
+    margin-bottom: 8px;
+    min-width: 180px;
+    max-height: 320px;
+    overflow-y: auto;
+    backdrop-filter: blur(12px);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    animation: fadeIn 0.15s ease;
+    z-index: 40;
+
+    &.menu-wide {
+      min-width: 240px;
+    }
+
+    &.speed-menu {
+      min-width: 80px;
+    }
+
+    .menu-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: @text-light;
+      padding: 4px 14px 6px;
+      letter-spacing: 0.5px;
+    }
+
+    .menu-label {
+      font-size: 11px;
+      color: @text-muted;
+      padding: 6px 14px 2px;
+    }
+
+    .menu-sep {
+      height: 1px;
+      background: @border-color;
+      margin: 6px 0;
+    }
+
+    .menu-item {
+      padding: 7px 14px;
+      font-size: 13px;
+      color: @text-muted;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+
+      &:hover {
+        background: @hover-bg;
+        color: @text-light;
+      }
+
+      &.active {
+        color: @primary-color;
+        font-weight: 600;
+      }
+
+      &.disabled {
+        opacity: 0.45;
+        cursor: default;
+
+        &:hover {
+          background: transparent;
+          color: @text-muted;
+        }
+      }
+    }
+
+    .menu-row {
+      .flex-align-center();
+      gap: 6px;
+      padding: 4px 12px;
+      justify-content: space-between;
+    }
+
+    .menu-btn {
+      flex: 1;
+      border: 1px solid @border-color;
+      background: rgba(255, 255, 255, 0.06);
+      color: @text-light;
+      border-radius: @radius-sm;
+      font-size: 12px;
+      padding: 6px 8px;
+      cursor: pointer;
+      .transition(background, 0.15s);
+
+      &:hover {
+        background: @hover-bg;
+      }
+
+      &.active {
+        color: @primary-color;
+        border-color: @primary-color;
+      }
+
+      &.wide {
+        flex: none;
+        width: 100%;
+      }
+    }
+
+    .menu-slider {
+      .flex-align-center();
+      gap: 8px;
+      padding: 5px 14px;
+      font-size: 12px;
+      color: @text-muted;
+
+      .menu-slider-name {
+        width: 36px;
+        flex: none;
+      }
+
+      input[type='range'] {
+        flex: 1;
+        height: 4px;
+        -webkit-appearance: none;
+        appearance: none;
+        background: rgba(255, 255, 255, 0.2);
+        border-radius: 2px;
+        outline: none;
+
+        &::-webkit-slider-thumb {
+          .slider-thumb(10px, @primary-color);
+        }
+      }
+
+      .menu-slider-val {
+        width: 42px;
+        text-align: right;
+        flex: none;
+        font-variant-numeric: tabular-nums;
+      }
+    }
+  }
+}
+
+// 铺满窗口：元素拉伸填满容器（保持原始比例则用默认的等比缩放）
+#videoPlayer.fill {
+  width: 100%;
+  height: 100%;
+}
+
+// 靠右侧按钮的弹出菜单右对齐，避免超出窗口
+.controls .right-controls .pop-menu {
+  left: auto;
+  right: 0;
+  transform: none;
+}
